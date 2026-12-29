@@ -18,14 +18,11 @@ tonic = { version = "0.14", default-features = false, features = [
   "transport",
   "channel",
   # `tls-ring`, NOT `tls-aws-lc`. aws-lc-rs needs cmake and a C toolchain, and
-  # this binary builds for x86_64-unknown-linux-musl (D63) — the same provider
-  # yadgar-dial picks, so cargo's feature unification cannot end up asking for
-  # both.
+  # this binary builds for x86_64-unknown-linux-musl (D63).
   #
-  # NAMED HERE rather than inherited from yadgar-dial. This crate serves TLS of
-  # its own now, so it needs the feature whether or not the dial crate happens to
-  # enable it — a dependency's feature is not something this code may rely on. It
-  # adds no crate: `ring` has been in the lock file since the dial pin moved.
+  # NAMED HERE rather than inherited from a dependency. This crate serves TLS
+  # of its own, so it needs the feature whatever another crate happens to
+  # enable — a dependency's feature is not something this code may rely on.
   "tls-ring",
 ] }
 # How this process starts, stops and restarts: ADR-0523's exit-on-change
@@ -67,6 +64,11 @@ candle-transformers = "0.11.1"
 tokenizers = { version = "0.23.2", default-features = false, features = [
   "fancy-regex",
 ] }
+# THE INFERENCE THREADS (E2). candle's CPU matrix products run on rayon, in
+# whichever rayon pool calls them, so the pool `src/pool.rs` builds with
+# `EMBED_INFERENCE_THREADS` threads is the bound. Already in the lock file by
+# way of candle, so this adds no crate.
+rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The model manifest digest (ADR-1658, kept by ADR-1820).
@@ -111,8 +113,7 @@ tokio-stream = { version = "0.1", features = ["net"] }
 # `tests/serve_tls.rs` proves the serving transport with REAL handshakes, so it
 # needs a certificate authority and a server certificate. They are MINTED PER
 # RUN rather than checked in: a fixture key in the repository is a secret in the
-# repository, and it expires on a date nobody is watching. Same crate and same
-# features yadgar-dial uses for the client half of this seam.
+# repository, and it expires on a date nobody is watching.
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 
 [lints.rust]

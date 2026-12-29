@@ -27,6 +27,18 @@ pub const MANIFEST_FILES: [&str; 4] = [
     "tokenizer.json",
 ];
 
+/// The files the loader reads WHEN PRESENT, relative to the model directory
+/// (E2, O-R10 (g)): the sentence-transformers `prompts` (the query and
+/// document prefixes) and `max_seq_length` (the sequence limit). A model card
+/// that states neither ships neither, and then has no prefix and the encoder's
+/// own limit. A file the loader reads is in the digest, so each is a manifest
+/// line exactly when it exists: a prompt added under the old digest is
+/// refused like any other change.
+pub const OPTIONAL_FILES: [&str; 2] = [
+    "config_sentence_transformers.json",
+    "sentence_bert_config.json",
+];
+
 /// The bytes of every manifest file, by relative path.
 pub struct ModelFiles {
     dir: PathBuf,
@@ -63,6 +75,22 @@ impl ModelFiles {
             })?;
             bytes.insert(name, content);
         }
+        for name in OPTIONAL_FILES {
+            let path = dir.join(name);
+            // ADR-0523-UNWATCHED: the model is an OCI artifact pulled by digest onto a read-only volume before the process starts (ADR-1820); it cannot change under a running pod, and a new model is a new rollout.
+            match std::fs::read(&path) {
+                Ok(content) => {
+                    bytes.insert(name, content);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(LoadError::File {
+                        path,
+                        reason: e.to_string(),
+                    })
+                }
+            }
+        }
         Ok(Self {
             dir: dir.to_path_buf(),
             bytes,
@@ -77,6 +105,11 @@ impl ModelFiles {
     /// The bytes of `name`, one of [`MANIFEST_FILES`].
     pub fn get(&self, name: &str) -> &[u8] {
         self.bytes.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// The bytes of `name`, one of [`OPTIONAL_FILES`], if the model ships it.
+    pub fn optional(&self, name: &str) -> Option<&[u8]> {
+        self.bytes.get(name).map(Vec::as_slice)
     }
 
     /// Take the bytes of `name` out, for a parser that wants them owned.
@@ -114,6 +147,13 @@ mod tests {
         let mut sorted = MANIFEST_FILES;
         sorted.sort_unstable();
         assert_eq!(sorted, MANIFEST_FILES);
+    }
+
+    #[test]
+    fn no_optional_file_is_also_required() {
+        for name in OPTIONAL_FILES {
+            assert!(!MANIFEST_FILES.contains(&name), "{name}");
+        }
     }
 
     #[test]

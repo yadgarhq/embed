@@ -18,9 +18,9 @@
 use std::net::SocketAddr;
 
 use tonic::transport::Server;
-use yadgar_embed::model::Model;
 use yadgar_embed::rotate::{self, Inputs, Schedule};
 use yadgar_embed::serve::{ClientAuth, ServerTls};
+use yadgar_embed::service::Embed;
 use yadgar_lifecycle::{drain_within, shutdown, Drain, DRAIN_BUDGET};
 
 use crate::{env_required, refusal};
@@ -60,7 +60,7 @@ pub fn install_logging() {
 pub async fn serve_until_drained(
     mut server: Server,
     tls: Option<ServerTls>,
-    model: Model,
+    embed: Embed,
     watch_inputs: Inputs,
     schedule: Schedule,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -111,9 +111,8 @@ pub async fn serve_until_drained(
     // around the serving future itself would bound the server's whole life
     // instead, and end the process one budget after boot, on every boot.
     // `EmbedService`, from the one function `tests/boot.rs` serves too. The
-    // model is held for the life of the server and dropped after the drain
-    // (E2 hands it to the service for inference).
-    let routes = yadgar_embed::service::routes(model.info().clone());
+    // service holds the model and the pool for the life of the server.
+    let routes = yadgar_embed::service::routes(embed);
 
     let (ask_to_stop, stop_requested) = tokio::sync::oneshot::channel();
     let serving = tokio::spawn(server.add_routes(routes).serve_with_shutdown(addr, async {
@@ -147,6 +146,5 @@ pub async fn serve_until_drained(
         ),
     }
 
-    drop(model);
     Ok(())
 }

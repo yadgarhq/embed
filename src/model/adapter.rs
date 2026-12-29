@@ -7,8 +7,10 @@
 //! - `modernbert`: candle's `ModernBert` behind two adapters (F6, R0's
 //!   method). The CONFIG adapter maps a published checkpoint's
 //!   `rope_parameters` onto the `global_rope_theta` and `local_rope_theta`
-//!   candle requires, and drops the classifier keys the encoder never reads
-//!   (a published `label2id` may carry integers, which candle's type refuses).
+//!   candle requires. It leaves the classifier keys alone: candle 0.11.1's
+//!   `classifier_config` is a `#[serde(flatten)] Option`, so a published
+//!   `label2id` with integer values parses to `None` rather than failing, and
+//!   the encoder never reads it (`tests/model.rs` loads such a config).
 //!   The TENSOR-NAME adapter strips the `model.` prefix candle asks for when
 //!   the checkpoint's tensors carry none.
 //!
@@ -92,9 +94,6 @@ fn modernbert_config(mut config: Value) -> Result<Value, String> {
             ))?;
         object.insert(candle_key.to_string(), theta);
     }
-    for unread in ["id2label", "label2id", "classifier_pooling"] {
-        object.remove(unread);
-    }
     Ok(config)
 }
 
@@ -103,7 +102,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_config_adapter_maps_rope_parameters_and_drops_the_classifier_keys() {
+    fn the_config_adapter_maps_rope_parameters_and_keeps_the_classifier_keys() {
         let adapted = modernbert_config(serde_json::json!({
             "rope_parameters": {
                 "full_attention": {"rope_theta": 160000.0},
@@ -116,9 +115,8 @@ mod tests {
         .unwrap();
         assert_eq!(adapted["global_rope_theta"], 160000.0);
         assert_eq!(adapted["local_rope_theta"], 10000.0);
-        assert!(adapted.get("label2id").is_none());
-        assert!(adapted.get("id2label").is_none());
-        assert!(adapted.get("classifier_pooling").is_none());
+        assert_eq!(adapted["label2id"], serde_json::json!({"LABEL_0": 0}));
+        assert_eq!(adapted["classifier_pooling"], "mean");
     }
 
     #[test]

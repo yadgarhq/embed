@@ -155,12 +155,23 @@ pub const MANIFEST_FILES: [&str; 4] = [
     "tokenizer.json",
 ];
 
+/// The files the loader reads WHEN PRESENT (E2, O-R10 (g)): the
+/// sentence-transformers prompts and the sequence limit. A file the loader
+/// reads is in the digest, so each is a manifest line when it exists.
+pub const OPTIONAL_FILES: [&str; 2] = [
+    "config_sentence_transformers.json",
+    "sentence_bert_config.json",
+];
+
 /// The manifest digest of `dir`, as the plan defines it: one line
-/// `<sha256 of the file>  <path relative to the model directory>` per file,
-/// sorted by path, joined with `\n`, then SHA-256 of that text, lowercase hex.
+/// `<sha256 of the file>  <path relative to the model directory>` per file
+/// the loader reads (the four required files, and each optional file that
+/// exists), sorted by path, joined with `\n`, then SHA-256 of that text,
+/// lowercase hex.
 pub fn manifest_digest(dir: &Path) -> String {
     use sha2::{Digest, Sha256};
     let mut paths = MANIFEST_FILES.to_vec();
+    paths.extend(OPTIONAL_FILES.into_iter().filter(|p| dir.join(p).exists()));
     paths.sort_unstable();
     let lines: Vec<String> = paths
         .iter()
@@ -421,4 +432,80 @@ fn pump(stream: impl Read, mut send: impl FnMut(String) -> bool) {
             return;
         }
     }
+}
+
+/// A scratch directory under the system temp dir, deleted on drop. The model
+/// tests rewrite a copy of a tiny encoder here and never touch the original.
+pub struct Scratch(pub PathBuf);
+
+impl Scratch {
+    /// An empty directory.
+    pub fn empty() -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "yadgar-embed-model-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).expect("the scratch directory must be created");
+        Self(root)
+    }
+
+    /// A copy of every manifest file of the model in `source`.
+    pub fn copy_of(source: &Path) -> Self {
+        let scratch = Self::empty();
+        for file in MANIFEST_FILES {
+            let to = scratch.0.join(file);
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::copy(source.join(file), &to).unwrap();
+        }
+        scratch
+    }
+
+    /// Write `contents` to `file` under the scratch directory.
+    pub fn write(&self, file: &str, contents: &str) {
+        std::fs::write(self.0.join(file), contents).unwrap();
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The settings a deployment renders for the model in `dir`, at sub-batch
+/// `batch_size`.
+pub fn settings(
+    dir: &Path,
+    family: yadgar_embed::model::Family,
+    sha256: &str,
+    batch_size: usize,
+) -> yadgar_embed::model::Settings {
+    let vars = [
+        ("EMBED_MODEL_DIR", dir.display().to_string()),
+        ("EMBED_MODEL_ID", "test/tiny".to_string()),
+        ("EMBED_MODEL_FAMILY", family.to_string()),
+        ("EMBED_MODEL_REVISION", "abc123".to_string()),
+        ("EMBED_MODEL_SHA256", sha256.to_string()),
+        ("EMBED_INFERENCE_THREADS", "2".to_string()),
+        ("EMBED_INFERENCE_CONCURRENCY", "1".to_string()),
+        ("EMBED_INFERENCE_BATCH_SIZE", batch_size.to_string()),
+    ];
+    yadgar_embed::model::Settings::from_lookup(|k| {
+        vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone())
+    })
+    .expect("a complete configuration")
+}
+
+/// Both tiny encoders: the variable naming each, and its family.
+pub const FAMILIES: [(&str, yadgar_embed::model::Family); 2] = [
+    (BERT, yadgar_embed::model::Family::Bert),
+    (MODERNBERT, yadgar_embed::model::Family::ModernBert),
+];
+
+/// The model in `dir`, loaded under its own manifest digest.
+pub fn load_dir(dir: &Path, family: yadgar_embed::model::Family) -> yadgar_embed::model::Model {
+    yadgar_embed::model::load(&settings(dir, family, &manifest_digest(dir), 8))
+        .unwrap_or_else(|e| panic!("{} must load as {family}: {e}", dir.display()))
 }

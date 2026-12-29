@@ -1,5 +1,5 @@
-//! Boot: the ten variables, the pool bounds, the family check, the boot log and
-//! the `Embed` stub (E1).
+//! Boot: the ten variables, the pool bounds, the family check, the boot log,
+//! the empty model directory and the routed `Embed` (E1, E2).
 //!
 //! Every refusal here is the REAL binary's, run the way a pod runs it
 //! (`support::Booted`, in its own mount namespace), so the order in which boot
@@ -8,15 +8,20 @@
 
 mod support;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 
 use support::{cleartext_env, env_with, run_to_exit, Booted, MARGIN};
-use yadgar_embed::model::{Family, ModelInfo, Settings};
+use yadgar_embed::infer::Inference;
+use yadgar_embed::model::{Family, Settings, MAX_CONCURRENCY, MAX_THREADS};
+use yadgar_embed::pb::yadgar::common::v1::Scope;
 use yadgar_embed::pb::yadgar::embed::v1::embed_service_client::EmbedServiceClient;
 use yadgar_embed::pb::yadgar::embed::v1::{EmbedKind, EmbedRequest};
+use yadgar_embed::pool::Pool;
+use yadgar_embed::service::Embed;
 
 /// Every variable boot requires, with no compiled-in default (ADR-0569).
 const REQUIRED: [&str; 10] = [
@@ -172,45 +177,96 @@ fn a_model_of_another_family_refuses_the_boot_naming_the_family_and_the_director
     assert!(line.contains(dir), "names the model directory: {line}");
 }
 
-/// `Embed` IS ROUTED, AND IT ANSWERS UNIMPLEMENTED WITH ITS OWN MESSAGE.
-///
-/// tonic answers UNIMPLEMENTED, with an empty message, for a method nobody
-/// registered. So the code alone would pass with the service deleted from
-/// `service::routes`; the message is what proves the stub is the one serving.
+/// `Embed` IS ROUTED TO THE LOADED MODEL: `routes` serves the service `main`
+/// builds, and it answers with a vector of the model's dimension (E2).
 #[tokio::test]
-async fn embed_answers_unimplemented_from_the_registered_stub() {
-    let info = ModelInfo {
-        id: "test/tiny".to_string(),
-        family: Family::Bert,
-        revision: "abc123".to_string(),
-        digest: "0".repeat(64),
-        dimension: 32,
-    };
+async fn embed_is_routed_and_answers_with_the_loaded_model() {
+    let dir = support::test_model_dir(support::BERT);
+    let engine = Arc::new(Inference::new(support::load_dir(&dir, Family::Bert), 8));
+    let embed = Embed::new(engine, Pool::new(2, 1).expect("a pool"));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(
         tonic::transport::Server::builder()
-            .add_routes(yadgar_embed::service::routes(info))
+            .add_routes(yadgar_embed::service::routes(embed))
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
     let mut client = EmbedServiceClient::connect(format!("http://127.0.0.1:{port}"))
         .await
         .expect("the loopback server accepts");
-    let status = tokio::time::timeout(
+    let response = tokio::time::timeout(
         Duration::from_secs(10),
         client.embed(EmbedRequest {
-            scope: None,
+            scope: Some(Scope::default()),
             kind: EmbedKind::Query as i32,
             texts: vec!["borrow checker".to_string()],
         }),
     )
     .await
     .expect("answers within 10 s")
-    .expect_err("E1 serves no embedding");
-    assert_eq!(status.code(), tonic::Code::Unimplemented);
+    .expect("embeds")
+    .into_inner();
+    assert_eq!(response.dimensions, 32);
+    assert_eq!(response.embeddings[0].values.len(), 32);
+    assert_eq!(response.checkpoint_sha256, support::manifest_digest(&dir));
+}
+
+/// AN EMPTY MODEL DIRECTORY REFUSES THE REAL BINARY'S BOOT, naming the first
+/// missing manifest file, and `Embed` is never served: no "listening" line.
+/// An image volume over an artifact containerd cannot unpack mounts empty
+/// with no error (O-R10, #1369 variant A2).
+#[test]
+fn an_empty_model_directory_refuses_the_boot_before_listening() {
+    let scratch = support::Scratch::empty();
+    let dir: &'static str = Box::leak(scratch.0.display().to_string().into_boxed_str());
+    let env = env_with("EMBED_MODEL_DIR", Some(dir));
+    let (status, output) = run_to_exit(&env);
+    assert!(!status.success(), "{output}");
+    let first = scratch.0.join("1_Pooling/config.json");
     assert!(
-        status.message().contains("E2"),
-        "the stub's own message, not tonic's unrouted answer: {:?}",
-        status.message()
+        output.contains(&first.display().to_string()),
+        "names the first missing file: {output}"
     );
+    assert!(
+        !output.contains("\"embed listening\""),
+        "Embed is never served: {output}"
+    );
+}
+
+/// THE POOL CEILINGS ARE THE CHART SCHEMA'S (#1376 item 4): the binary refuses
+/// one past `maximum` for `inferenceThreads` and `inferenceConcurrency`, and
+/// accepts the maximum, so the chart can admit nothing the binary refuses.
+#[test]
+fn the_thread_and_permit_ceilings_are_the_schema_maximums() {
+    let schema: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("chart/values.schema.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    for (key, var, ceiling) in [
+        ("inferenceThreads", "EMBED_INFERENCE_THREADS", MAX_THREADS),
+        (
+            "inferenceConcurrency",
+            "EMBED_INFERENCE_CONCURRENCY",
+            MAX_CONCURRENCY,
+        ),
+    ] {
+        assert_eq!(
+            schema["properties"][key]["maximum"].as_u64(),
+            Some(ceiling as u64),
+            "{key}"
+        );
+        for (value, ok) in [(ceiling, true), (ceiling + 1, false)] {
+            let value: &'static str = Box::leak(value.to_string().into_boxed_str());
+            let env = env_with(var, Some(value));
+            let parsed = Settings::from_lookup(|k| {
+                env.iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            });
+            assert_eq!(parsed.is_ok(), ok, "{var}={value}: {parsed:?}");
+        }
+    }
 }
