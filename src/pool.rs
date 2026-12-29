@@ -1,13 +1,18 @@
 //! The bounded blocking pool (E2): `EMBED_INFERENCE_CONCURRENCY` permits and
 //! `EMBED_INFERENCE_THREADS` threads.
 //!
-//! **THE WAIT IS BOUNDED BY THE CALLER'S DEADLINE, AND ONLY BY IT.** A job
+//! **THE WAIT IS BOUNDED, FOR EVERY CALLER.** A job that states a deadline
 //! waits for a permit under its caller's `grpc-timeout`, and a job whose
 //! deadline passes first never runs: the caller gets DEADLINE_EXCEEDED
-//! (`service.rs`). A call that states NO deadline waits until a permit comes
-//! free, so the waiters are not yet capped; the plan's "no unbounded queue"
-//! holds only for callers that send a deadline (the plan has `recall` send one
-//! on every call, F8). Bounding the deadline-less wait is yaadgaar #1392.
+//! (`service.rs`). A job that states NO deadline waits for nothing: it takes a
+//! permit only if one is free this instant, and otherwise is refused at once
+//! with the same DEADLINE_EXCEEDED, as if its deadline were now. So no caller
+//! ever queues without a time limit, and the waiters are only ever callers
+//! that stated one. This is the plan's "no unbounded queue" (yaadgaar #1392,
+//! decided under ADR-1804). It adds no chart knob and no constant, and it
+//! agrees with ADR-1019: a hop without a caller deadline falls back to its own
+//! ceiling, and the ceiling here is no wait. The planned caller, `recall`,
+//! sends a deadline on every call (F8), so it never meets the refusal.
 //!
 //! **INFERENCE NEVER RUNS ON A TOKIO WORKER.** A job runs on a blocking thread,
 //! inside a rayon pool of `EMBED_INFERENCE_THREADS` threads: candle's matrix
@@ -21,7 +26,7 @@
 
 use std::sync::Arc;
 
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, TryAcquireError};
 use tokio::time::Instant;
 
 /// Why a job did not run, or did not finish.
@@ -55,20 +60,24 @@ impl Pool {
     }
 
     /// Run `job` on the pool once a permit is free, or refuse it when
-    /// `deadline` passes first. `None` waits as long as it takes.
+    /// `deadline` passes first. `None` does not wait: with no permit free at
+    /// once, it is refused with `DeadlineExceeded` (#1392).
     pub async fn run<T, F>(&self, deadline: Option<Instant>, job: F) -> Result<T, PoolError>
     where
         T: Send + 'static,
         F: FnOnce() -> T + Send + 'static,
     {
-        let acquire = self.permits.clone().acquire_owned();
+        let permits = self.permits.clone();
         let permit = match deadline {
-            None => acquire.await,
-            Some(deadline) => tokio::time::timeout_at(deadline, acquire)
+            None => permits.try_acquire_owned().map_err(|e| match e {
+                TryAcquireError::NoPermits => PoolError::DeadlineExceeded,
+                TryAcquireError::Closed => PoolError::Failed(e.to_string()),
+            })?,
+            Some(deadline) => tokio::time::timeout_at(deadline, permits.acquire_owned())
                 .await
-                .map_err(|_| PoolError::DeadlineExceeded)?,
-        }
-        .map_err(|e| PoolError::Failed(e.to_string()))?;
+                .map_err(|_| PoolError::DeadlineExceeded)?
+                .map_err(|e| PoolError::Failed(e.to_string()))?,
+        };
         let threads = self.threads.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;

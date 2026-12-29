@@ -133,6 +133,78 @@ async fn a_job_with_no_permit_before_its_deadline_is_refused_and_never_runs() {
     assert_eq!(ran.load(Ordering::SeqCst), 0, "the refused job never ran");
 }
 
+/// #1392: a job that states NO deadline never waits. With the permit held it
+/// is refused at once and never runs, so the waiters are capped at zero for
+/// such callers. With a permit free it runs.
+///
+/// MUTATION: let `None` wait on the semaphore again and the refusal arrives
+/// only after the 3 s hold, and the `took` assertion fails.
+#[tokio::test]
+async fn a_job_with_no_deadline_and_no_free_permit_is_refused_at_once_and_never_runs() {
+    let pool = Arc::new(Pool::new(2, 1).expect("a pool"));
+    assert_eq!(
+        pool.run(None, || 7).await.expect("a free permit runs it"),
+        7
+    );
+    let holding = Arc::new(AtomicUsize::new(0));
+    let holder = {
+        let pool = pool.clone();
+        let holding = holding.clone();
+        tokio::spawn(async move {
+            pool.run(None, move || {
+                holding.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(HOLD)
+            })
+            .await
+        })
+    };
+    until("the holder to run", || holding.load(Ordering::SeqCst) == 1).await;
+    let ran = Arc::new(AtomicUsize::new(0));
+    let counted = ran.clone();
+    let started = Instant::now();
+    let second = pool
+        .run(None, move || counted.fetch_add(1, Ordering::SeqCst))
+        .await;
+    let took = started.elapsed();
+    assert!(
+        matches!(second, Err(PoolError::DeadlineExceeded)),
+        "{second:?}"
+    );
+    assert!(took < Duration::from_millis(500), "waited {took:?}");
+    holder.await.unwrap().expect("the holder runs");
+    assert_eq!(ran.load(Ordering::SeqCst), 0, "the refused job never ran");
+}
+
+/// #1392 OVER A REAL SERVER: a request with no `grpc-timeout`, while the one
+/// permit is held, answers DEADLINE_EXCEEDED at once and runs no inference.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_with_no_grpc_timeout_and_no_free_permit_answers_at_once() {
+    let embedder = slow();
+    let (client, _) = serve(embedder.clone()).await;
+    let mut holder = client.clone();
+    let holding = tokio::spawn(async move { holder.embed(request(true)).await });
+    until("the holder's embedding to start", || {
+        embedder.calls.load(Ordering::SeqCst) == 1
+    })
+    .await;
+
+    let mut second = client.clone();
+    let started = Instant::now();
+    let status = second
+        .embed(request(true))
+        .await
+        .expect_err("no permit and no deadline");
+    let took = started.elapsed();
+    assert_eq!(status.code(), Code::DeadlineExceeded, "{status:?}");
+    assert!(took < Duration::from_millis(500), "waited {took:?}");
+    assert_eq!(
+        embedder.calls.load(Ordering::SeqCst),
+        1,
+        "the second request ran no inference"
+    );
+    holding.await.unwrap().expect("the holder answers");
+}
+
 /// The pool's threads are `EMBED_INFERENCE_THREADS`: the job runs inside a
 /// rayon pool of that size, which candle's matrix products then use.
 #[tokio::test]

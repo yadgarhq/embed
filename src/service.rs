@@ -5,7 +5,8 @@
 //! `Scope`, an `UNSPECIFIED` or unknown kind, no texts, an empty text or more
 //! than 64 texts answers INVALID_ARGUMENT, and no inference runs. A request
 //! that finds no permit before its deadline answers DEADLINE_EXCEEDED and runs
-//! none either (`pool.rs`).
+//! none either, and a request with no deadline finds no free permit at once
+//! and answers the same (`pool.rs`, #1392).
 
 use std::sync::Arc;
 use std::time::Duration;
