@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Code;
+use yadgar_embed::cache::VectorCache;
 use yadgar_embed::infer::{Embedded, Embedder, InferError, Inference, Kind};
 use yadgar_embed::model::{Family, ModelInfo};
 use yadgar_embed::pb::yadgar::common::v1::Scope;
@@ -61,7 +62,11 @@ fn slow() -> Arc<Slow> {
 
 /// `routes` over `embedder` with one permit, served on loopback.
 async fn serve(embedder: Arc<Slow>) -> (EmbedServiceClient<tonic::transport::Channel>, u16) {
-    let embed = Embed::new(embedder, Pool::new(2, 1).expect("a pool"));
+    let embed = Embed::new(
+        embedder,
+        Pool::new(2, 1).expect("a pool"),
+        Arc::new(VectorCache::disabled()),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(

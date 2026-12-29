@@ -1,5 +1,6 @@
-//! Boot: the ten variables, the pool bounds, the family check, the boot log,
-//! the empty model directory and the routed `Embed` (E1, E2).
+//! Boot: the ten variables, the four cache variables (E3), the pool bounds,
+//! the family check, the boot log, the empty model directory and the routed
+//! `Embed` (E1, E2).
 //!
 //! Every refusal here is the REAL binary's, run the way a pod runs it
 //! (`support::Booted`, in its own mount namespace), so the order in which boot
@@ -15,6 +16,7 @@ use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 
 use support::{cleartext_env, env_with, run_to_exit, Booted, MARGIN};
+use yadgar_embed::cache::VectorCache;
 use yadgar_embed::infer::Inference;
 use yadgar_embed::model::{Family, Settings, MAX_CONCURRENCY, MAX_THREADS};
 use yadgar_embed::pb::yadgar::common::v1::Scope;
@@ -61,6 +63,52 @@ fn each_required_variable_unset_or_empty_refuses_the_boot_naming_it() {
             );
         }
     }
+}
+
+/// The vector cache's four variables (E3), required with no default whether
+/// the cache is enabled or not. The library names the variable first, as
+/// `<NAME>: <why>`.
+#[test]
+fn each_cache_variable_unset_refuses_the_boot_naming_it() {
+    for key in [
+        "EMBED_CACHE_ENABLED",
+        "EMBED_CACHE_TTL_SECONDS",
+        "EMBED_CACHE_MAX_ENTRY_BYTES",
+        "EMBED_CACHE_TIMEOUT_MS",
+    ] {
+        let line = refusal(&env_with(key, None));
+        assert!(
+            line.starts_with(&format!("Error: {key}: ")),
+            "{key}: {line}"
+        );
+    }
+}
+
+/// An enabled cache with no hop configured is a deployment mistake, refused
+/// at boot by name (the cache plan: "Configuration mistake: refuse boot").
+#[test]
+fn an_enabled_cache_with_no_valkey_address_refuses_the_boot() {
+    let line = refusal(&env_with("EMBED_CACHE_ENABLED", Some("1")));
+    assert!(line.starts_with("Error: YADGAR_VALKEY_ADDR: "), "{line}");
+}
+
+/// An enabled cache whose `maxEntryBytes` cannot hold one vector of the loaded
+/// model (the tiny model's 32 dimensions are 133 bytes) refuses the boot by
+/// name: otherwise every write would be dropped as too large, silently.
+#[test]
+fn an_enabled_cache_too_small_for_one_vector_refuses_the_boot() {
+    let mut env = env_with("EMBED_CACHE_ENABLED", Some("1"));
+    env.retain(|(k, _)| *k != "EMBED_CACHE_MAX_ENTRY_BYTES");
+    env.extend([
+        ("EMBED_CACHE_MAX_ENTRY_BYTES", "132"),
+        ("YADGAR_VALKEY_ADDR", "127.0.0.1:1"),
+        ("VALKEY_TLS_ENABLED", "0"),
+    ]);
+    let line = refusal(&env);
+    assert!(
+        line.starts_with("Error: EMBED_CACHE_MAX_ENTRY_BYTES: "),
+        "{line}"
+    );
 }
 
 #[test]
@@ -183,7 +231,11 @@ fn a_model_of_another_family_refuses_the_boot_naming_the_family_and_the_director
 async fn embed_is_routed_and_answers_with_the_loaded_model() {
     let dir = support::test_model_dir(support::BERT);
     let engine = Arc::new(Inference::new(support::load_dir(&dir, Family::Bert), 8));
-    let embed = Embed::new(engine, Pool::new(2, 1).expect("a pool"));
+    let embed = Embed::new(
+        engine,
+        Pool::new(2, 1).expect("a pool"),
+        Arc::new(VectorCache::disabled()),
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(

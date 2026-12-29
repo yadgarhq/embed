@@ -105,6 +105,13 @@ pub fn cleartext_env() -> Vec<(&'static str, &'static str)> {
         ("EMBED_INFERENCE_THREADS", "2"),
         ("EMBED_INFERENCE_CONCURRENCY", "1"),
         ("EMBED_INFERENCE_BATCH_SIZE", "8"),
+        // THE VECTOR CACHE (E3): four variables, none with a default, at the
+        // chart's `cache.*` defaults. Disabled, as `chart/values.yaml` ships it
+        // until platform admits `embed` to Valkey, so no case here dials one.
+        ("EMBED_CACHE_ENABLED", "0"),
+        ("EMBED_CACHE_TTL_SECONDS", "3600"),
+        ("EMBED_CACHE_MAX_ENTRY_BYTES", "4096"),
+        ("EMBED_CACHE_TIMEOUT_MS", "25"),
     ]
 }
 

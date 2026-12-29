@@ -1,0 +1,175 @@
+"""E3: what the chart states and renders for the vector cache (ADR-1661).
+
+- `cache.ttlSeconds` is a schema-`required` integer whose `values.yaml` value
+  is R0's proposal for the `embed` cache, 3,600 s (docs
+  measurements/recall-r0-inference-2026-12-28.md, criterion 10).
+- The four `EMBED_CACHE_*` variables render from the values that name them,
+  whether the cache is on or not.
+- The Valkey hop's variables and volumes render only while the cache is on,
+  and `valkey.tls.enabled` has no default then (ADR-0845).
+
+Every render goes through `chart/ci/values.yaml` first, then a case file with
+DISTINCT values, so a template that read the wrong key renders the wrong value.
+
+Run: python3 -m pytest scripts/tests/ -q
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import yaml
+
+REPO = Path(__file__).resolve().parents[2]
+CHART = REPO / "chart"
+CI_VALUES = CHART / "ci" / "values.yaml"
+
+# R0's proposal for the `embed` cache TTL, in seconds. A literal (ADR-0599): a
+# new measurement is a deliberate edit here, not a silent drift.
+R0_EMBED_TTL_SECONDS = 3600
+
+CACHE = {"enabled": True, "ttlSeconds": 7201, "maxEntryBytes": 333, "timeoutMs": 41}
+
+
+def test_the_cache_timeout_is_capped_at_400_ms(tmp_path):
+    """A call with no deadline reads the cache before it asks for a permit, so a
+    stalled read costs up to `timeoutMs` before its #1392 refusal. 400 keeps that
+    refusal inside 500 ms; 401 is refused, though the library would take 1000."""
+    ok = template(tmp_path, {"cache": {"timeoutMs": 400}})
+    assert ok.returncode == 0, ok.stderr
+    refused = template(tmp_path, {"cache": {"timeoutMs": 401}})
+    assert refused.returncode != 0, "timeoutMs=401 rendered"
+    assert "timeoutMs" in refused.stderr, refused.stderr
+
+
+def helm(*arguments: str) -> subprocess.CompletedProcess[str]:
+    binary = shutil.which("helm")
+    # NOT A SKIP (ADR-0650): a pass reported without helm is a pass nobody earned.
+    assert binary, "helm is not on PATH; install it rather than skipping"
+    return subprocess.run([binary, *arguments], capture_output=True, text=True)
+
+
+def template(tmp_path: Path, body: dict) -> subprocess.CompletedProcess[str]:
+    values = tmp_path / "e3.yaml"
+    values.write_text(yaml.safe_dump(body))
+    return helm("template", "x", str(CHART), "-f", str(CI_VALUES), "-f", str(values))
+
+
+def pod(tmp_path: Path, body: dict) -> dict:
+    result = template(tmp_path, body)
+    assert result.returncode == 0, result.stderr
+    docs = [d for d in yaml.safe_load_all(result.stdout) if isinstance(d, dict)]
+    (deployment,) = [d for d in docs if d.get("kind") == "Deployment"]
+    return deployment["spec"]["template"]["spec"]
+
+
+def env(spec: dict) -> dict[str, str | None]:
+    (container,) = spec["containers"]
+    return {e["name"]: e.get("value") for e in container["env"]}
+
+
+def test_the_ttl_is_a_required_integer_whose_default_is_r0s_proposal():
+    schema = json.loads((CHART / "values.schema.json").read_text())
+    cache = schema["properties"]["cache"]
+    assert "cache" in schema["required"]
+    assert "ttlSeconds" in cache["required"]
+    assert cache["properties"]["ttlSeconds"] == {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 2592000,
+    }
+    values = yaml.safe_load((CHART / "values.yaml").read_text())
+    assert values["cache"]["ttlSeconds"] == R0_EMBED_TTL_SECONDS
+
+
+def test_the_ttl_cannot_be_dropped_or_made_a_string(tmp_path):
+    for bad in (None, "3600", 0, 2592001, 1.5):
+        result = template(tmp_path, {"cache": {"ttlSeconds": bad}})
+        assert result.returncode != 0, f"ttlSeconds={bad!r} rendered"
+        assert "ttlSeconds" in result.stderr, result.stderr
+
+
+def test_the_default_render_is_a_disabled_cache_with_no_hop(tmp_path):
+    spec = pod(tmp_path, {})
+    variables = env(spec)
+    assert {k: v for k, v in variables.items() if k.startswith("EMBED_CACHE_")} == {
+        "EMBED_CACHE_ENABLED": "0",
+        "EMBED_CACHE_TTL_SECONDS": "3600",
+        "EMBED_CACHE_MAX_ENTRY_BYTES": "4096",
+        "EMBED_CACHE_TIMEOUT_MS": "25",
+    }
+    assert not [k for k in variables if "VALKEY" in k], variables
+    assert not [v["name"] for v in spec["volumes"] if v["name"].startswith("valkey")]
+
+
+def test_an_enabled_cache_over_tls_renders_the_hop_from_its_values(tmp_path):
+    spec = pod(
+        tmp_path,
+        {
+            "cache": CACHE,
+            "valkey": {
+                "addr": "cache.e3:6390",
+                "passwordSecret": "e3-pass",
+                "passwordSecretKey": "e3-pass-key",
+                "tls": {
+                    "enabled": True,
+                    "caSecret": "e3-ca",
+                    "caSecretKey": "e3-ca-key",
+                    "clientCertSecret": "e3-leaf",
+                },
+            },
+        },
+    )
+    variables = env(spec)
+    assert {k: v for k, v in variables.items() if k.startswith("EMBED_CACHE_")} == {
+        "EMBED_CACHE_ENABLED": "1",
+        "EMBED_CACHE_TTL_SECONDS": "7201",
+        "EMBED_CACHE_MAX_ENTRY_BYTES": "333",
+        "EMBED_CACHE_TIMEOUT_MS": "41",
+    }
+    assert {k: v for k, v in variables.items() if "VALKEY" in k} == {
+        "YADGAR_VALKEY_ADDR": "cache.e3:6390",
+        "VALKEY_TLS_ENABLED": "1",
+        "VALKEY_TLS_CA_FILE": "/var/run/config/valkey-ca/ca.pem",
+        "VALKEY_TLS_CLIENT_CERT_FILE": "/var/run/secrets/valkey-client/tls.crt",
+        "VALKEY_TLS_CLIENT_KEY_FILE": "/var/run/secrets/valkey-client/tls.key",
+        "YADGAR_VALKEY_PASSWORD_FILE": "/var/run/secrets/valkey/password",
+    }
+    volumes = {v["name"]: v["secret"] for v in spec["volumes"] if v["name"].startswith("valkey")}
+    assert volumes["valkey-ca"]["secretName"] == "e3-ca"
+    assert volumes["valkey-ca"]["items"] == [{"key": "e3-ca-key", "path": "ca.pem"}]
+    assert volumes["valkey-client"]["secretName"] == "e3-leaf"
+    assert volumes["valkey-client"]["items"] == [
+        {"key": "tls.crt", "path": "tls.crt"},
+        {"key": "tls.key", "path": "tls.key"},
+    ]
+    assert volumes["valkey-password"]["secretName"] == "e3-pass"
+    assert volumes["valkey-password"]["items"] == [{"key": "e3-pass-key", "path": "password"}]
+    (container,) = spec["containers"]
+    mounts = {m["name"]: m for m in container["volumeMounts"] if m["name"].startswith("valkey")}
+    assert {n: (m["mountPath"], m.get("readOnly")) for n, m in mounts.items()} == {
+        "valkey-ca": ("/var/run/config/valkey-ca", True),
+        "valkey-client": ("/var/run/secrets/valkey-client", True),
+        "valkey-password": ("/var/run/secrets/valkey", True),
+    }
+    for mount in mounts.values():
+        assert "subPath" not in mount, "a subPath mount is never refreshed"
+
+
+def test_an_enabled_cache_in_cleartext_renders_no_tls_material(tmp_path):
+    spec = pod(tmp_path, {"cache": CACHE, "valkey": {"tls": {"enabled": False}}})
+    variables = env(spec)
+    assert variables["VALKEY_TLS_ENABLED"] == "0"
+    assert not [k for k in variables if k.startswith("VALKEY_TLS_") and k != "VALKEY_TLS_ENABLED"]
+    names = [v["name"] for v in spec["volumes"]]
+    assert "valkey-ca" not in names and "valkey-client" not in names
+
+
+def test_an_enabled_cache_refuses_a_missing_tls_switch_by_name(tmp_path):
+    for tls in ({}, {"enabled": "true"}, {"enabled": None}):
+        result = template(tmp_path, {"cache": CACHE, "valkey": {"tls": tls}})
+        assert result.returncode != 0, f"valkey.tls={tls!r} rendered"
+        assert "valkey.tls.enabled" in result.stderr, result.stderr

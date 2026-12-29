@@ -14,6 +14,7 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use tonic::{Code, Request};
+use yadgar_embed::cache::VectorCache;
 use yadgar_embed::infer::Inference;
 use yadgar_embed::model::Family;
 use yadgar_embed::pb::yadgar::common::v1::Scope;
@@ -39,6 +40,7 @@ fn service(engine: &Arc<Inference>) -> Embed {
     Embed::new(
         engine.clone(),
         Pool::new(2, 1).expect("a pool of 2 threads"),
+        Arc::new(VectorCache::disabled()),
     )
 }
 

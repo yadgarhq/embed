@@ -7,6 +7,12 @@
 //! that finds no permit before its deadline answers DEADLINE_EXCEEDED and runs
 //! none either, and a request with no deadline finds no free permit at once
 //! and answers the same (`pool.rs`, #1392).
+//!
+//! **A CACHED TEXT RUNS NO INFERENCE (E3, ADR-1661).** Each text is looked up
+//! in the D17 vector cache first, in one read bounded by the cache timeout and
+//! the caller's deadline. Only the misses are embedded, and their vectors are
+//! stored without the answer waiting. A request whose every text is cached
+//! asks for no permit. A cache fault is a miss: it never fails the request.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,11 +20,13 @@ use std::time::Duration;
 use prost::Message;
 use tonic::service::Routes;
 use tonic::{Request, Response, Status};
+use yadgar_cache::Key;
 use yadgar_telemetry::grpc::status_name;
 use yadgar_telemetry::observe::{Call, Outcome};
 use yadgar_telemetry::pb::yadgar::telemetry::v1::Kind as CallKind;
 
-use crate::infer::{Embedder, Kind};
+use crate::cache::VectorCache;
+use crate::infer::{Embedded, Embedder, Kind};
 use crate::pb::yadgar::common::v1::Scope;
 use crate::pb::yadgar::embed::v1::embed_service_server::{EmbedService, EmbedServiceServer};
 use crate::pb::yadgar::embed::v1::{EmbedKind, EmbedRequest, EmbedResponse, Embedding};
@@ -39,19 +47,21 @@ pub const MAX_TEXTS: usize = 64;
 /// the refusal leave first. Decided under ADR-1804.
 pub const ANSWER_RESERVE: Duration = Duration::from_millis(50);
 
-/// The `EmbedService` implementation: the embedder boot built, and the pool
-/// its inference runs on.
+/// The `EmbedService` implementation: the embedder boot built, the pool its
+/// inference runs on, and the vector cache in front of both (E3).
 #[derive(Clone)]
 pub struct Embed {
     embedder: Arc<dyn Embedder>,
     pool: Arc<Pool>,
+    cache: Arc<VectorCache>,
 }
 
 impl Embed {
-    pub fn new(embedder: Arc<dyn Embedder>, pool: Pool) -> Self {
+    pub fn new(embedder: Arc<dyn Embedder>, pool: Pool, cache: Arc<VectorCache>) -> Self {
         Self {
             embedder,
             pool: Arc::new(pool),
+            cache,
         }
     }
 }
@@ -99,26 +109,55 @@ fn validate(req: EmbedRequest) -> Result<(Kind, Vec<String>), Status> {
 }
 
 impl Embed {
+    /// The answer to a valid request: each text's vector from the cache when
+    /// it holds one, from the model when it does not (E3), in request order.
     async fn answer(
         &self,
         deadline: Option<tokio::time::Instant>,
         req: EmbedRequest,
     ) -> Result<Response<EmbedResponse>, Status> {
         let (kind, texts) = validate(req)?;
-        let embedder = self.embedder.clone();
-        let vectors = self
-            .pool
-            .run(deadline, move || embedder.embed(kind, &texts))
-            .await
-            .map_err(|e| match e {
-                PoolError::DeadlineExceeded => Status::deadline_exceeded(e.to_string()),
-                PoolError::Build(_) | PoolError::Failed(_) => Status::internal(e.to_string()),
-            })?
-            .map_err(|e| Status::internal(e.to_string()))?;
         let info = self.embedder.info();
+        let keys: Vec<Key> = texts
+            .iter()
+            .map(|t| self.cache.key(&info.digest, kind, t))
+            .collect();
+        // ONE READ FOR EVERY TEXT, BEFORE A PERMIT IS ASKED FOR. It is bounded
+        // by the cache timeout and by the caller's deadline, whichever comes
+        // first; with no deadline, by the timeout alone (#1392). A fault is a
+        // miss: the text is computed (ADR-1661).
+        let mut vectors = self
+            .cache
+            .lookup(
+                &keys,
+                info.dimension,
+                deadline.map(tokio::time::Instant::into_std),
+            )
+            .await;
+        let missing: Vec<usize> = (0..vectors.len())
+            .filter(|&i| vectors[i].is_none())
+            .collect();
+        // EVERY TEXT CACHED, NO PERMIT: a request that needs no inference does
+        // not wait for, or get refused by, a saturated pool.
+        if !missing.is_empty() {
+            let wanted = missing.iter().map(|&i| texts[i].clone()).collect();
+            let computed = self.infer(deadline, kind, wanted).await?;
+            // Stored on a spawned task: the answer does not wait for the write.
+            let _write = self.cache.store(
+                missing
+                    .iter()
+                    .zip(&computed)
+                    .map(|(&i, embedded)| (keys[i].clone(), embedded))
+                    .collect(),
+            );
+            for (i, embedded) in missing.into_iter().zip(computed) {
+                vectors[i] = Some(embedded);
+            }
+        }
         Ok(Response::new(EmbedResponse {
             embeddings: vectors
                 .into_iter()
+                .flatten()
                 .map(|e| Embedding {
                     values: e.values,
                     truncated: e.truncated,
@@ -129,6 +168,33 @@ impl Embed {
             dimensions: u32::try_from(info.dimension)
                 .map_err(|_| Status::internal("the model's dimension does not fit a u32"))?,
         }))
+    }
+
+    /// Embeds `texts` as `kind` on the pool, within the deadline.
+    async fn infer(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+        kind: Kind,
+        texts: Vec<String>,
+    ) -> Result<Vec<Embedded>, Status> {
+        let embedder = self.embedder.clone();
+        let count = texts.len();
+        let vectors = self
+            .pool
+            .run(deadline, move || embedder.embed(kind, &texts))
+            .await
+            .map_err(|e| match e {
+                PoolError::DeadlineExceeded => Status::deadline_exceeded(e.to_string()),
+                PoolError::Build(_) | PoolError::Failed(_) => Status::internal(e.to_string()),
+            })?
+            .map_err(|e| Status::internal(e.to_string()))?;
+        if vectors.len() != count {
+            return Err(Status::internal(format!(
+                "the model gave {} vectors for {count} texts",
+                vectors.len()
+            )));
+        }
+        Ok(vectors)
     }
 }
 
