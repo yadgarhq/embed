@@ -584,7 +584,8 @@ fn cargo_tree(args: &[&str]) -> (bool, String) {
 
 #[test]
 fn the_crate_links_no_store_and_no_native_inference_or_tokenizer_runtime() {
-    let (ok, tree) = cargo_tree(&["--edges", "normal,build", "--prefix", "none"]);
+    // Every edge kind cargo tree shows by default: normal, build and dev.
+    let (ok, tree) = cargo_tree(&["--prefix", "none"]);
     assert!(ok, "cargo tree failed: {tree}");
     let crates: HashSet<&str> = tree
         .lines()

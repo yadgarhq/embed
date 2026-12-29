@@ -108,27 +108,68 @@ fn the_sub_batch_bounds_are_one_and_sixty_four() {
     }
 }
 
+/// `cleartext_env` pointed at the test encoder `var` names, under `family`.
+fn env_for(var: &str, family: &'static str) -> Vec<(&'static str, &'static str)> {
+    let dir = support::test_model_dir(var);
+    let digest: &'static str = Box::leak(support::manifest_digest(&dir).into_boxed_str());
+    let dir: &'static str = Box::leak(dir.display().to_string().into_boxed_str());
+    let mut env: Vec<_> = cleartext_env()
+        .into_iter()
+        .filter(|(k, _)| {
+            !matches!(
+                *k,
+                "EMBED_MODEL_DIR" | "EMBED_MODEL_FAMILY" | "EMBED_MODEL_SHA256"
+            )
+        })
+        .collect();
+    env.extend([
+        ("EMBED_MODEL_DIR", dir),
+        ("EMBED_MODEL_FAMILY", family),
+        ("EMBED_MODEL_SHA256", digest),
+    ]);
+    env
+}
+
+/// EACH TINY ENCODER BOOTS THE REAL BINARY THROUGH ITS FAMILY'S ADAPTER, and
+/// the boot log names the model id, the family, the revision, the digest and
+/// the dimension. Then SIGTERM drains it and it exits 0.
 #[test]
 fn the_boot_log_names_the_model_id_family_revision_digest_and_dimension() {
-    let env = cleartext_env();
-    let get = |k: &str| env.iter().find(|(n, _)| *n == k).unwrap().1;
-    let mut booted = Booted::start(&env);
-    let line = booted.wait_for_line(
-        "the \"embed model loaded\" line",
-        support::BOOT_DEADLINE,
-        |l| l.contains("\"embed model loaded\""),
-    );
-    booted.wait_until_listening();
-    let parsed: serde_json::Value = serde_json::from_str(&line).expect("a JSON log line");
-    let fields = &parsed["fields"];
-    assert_eq!(fields["model_id"], get("EMBED_MODEL_ID"), "{line}");
-    assert_eq!(fields["family"], "bert", "{line}");
-    assert_eq!(fields["revision"], get("EMBED_MODEL_REVISION"), "{line}");
-    assert_eq!(fields["digest"], get("EMBED_MODEL_SHA256"), "{line}");
-    assert_eq!(fields["dimension"], 32, "{line}");
-    booted.terminate();
-    let status = booted.wait_for_exit("after SIGTERM", MARGIN);
-    assert!(status.success(), "drains and exits zero: {status:?}");
+    for (var, family) in [(support::BERT, "bert"), (support::MODERNBERT, "modernbert")] {
+        let env = env_for(var, family);
+        let get = |k: &str| env.iter().find(|(n, _)| *n == k).unwrap().1;
+        let mut booted = Booted::start(&env);
+        let line = booted.wait_for_line(
+            "the \"embed model loaded\" line",
+            support::BOOT_DEADLINE,
+            |l| l.contains("\"embed model loaded\""),
+        );
+        booted.wait_until_listening();
+        let parsed: serde_json::Value = serde_json::from_str(&line).expect("a JSON log line");
+        let fields = &parsed["fields"];
+        assert_eq!(fields["model_id"], get("EMBED_MODEL_ID"), "{line}");
+        assert_eq!(fields["family"], family, "{line}");
+        assert_eq!(fields["revision"], get("EMBED_MODEL_REVISION"), "{line}");
+        assert_eq!(fields["digest"], get("EMBED_MODEL_SHA256"), "{line}");
+        assert_eq!(fields["dimension"], 32, "{line}");
+        booted.terminate();
+        let status = booted.wait_for_exit("after SIGTERM", MARGIN);
+        assert!(
+            status.success(),
+            "{family}: drains and exits zero: {status:?}"
+        );
+    }
+}
+
+/// THE MODERNBERT ENCODER UNDER `EMBED_MODEL_FAMILY=bert` REFUSES THE BOOT,
+/// naming the family and the model directory.
+#[test]
+fn a_model_of_another_family_refuses_the_boot_naming_the_family_and_the_directory() {
+    let env = env_for(support::MODERNBERT, "bert");
+    let dir = env.iter().find(|(k, _)| *k == "EMBED_MODEL_DIR").unwrap().1;
+    let line = refusal(&env);
+    assert!(line.contains("EMBED_MODEL_FAMILY=bert"), "{line}");
+    assert!(line.contains(dir), "names the model directory: {line}");
 }
 
 /// `Embed` IS ROUTED, AND IT ANSWERS UNIMPLEMENTED WITH ITS OWN MESSAGE.
