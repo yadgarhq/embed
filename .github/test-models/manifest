@@ -1,0 +1,29 @@
+# Test models for `cargo test` (recall P13, yaadgaar 760, ADR-1659).
+#
+# The shared `ci-pr.yaml` `test` job (yadgarhq/actions) reads this file. Each
+# line is one file: `<variable> <file> <sha256> <source>`. The job puts the file
+# at `$RUNNER_TEMP/test-models/<variable>/<file>`, checks it with `sha256sum -c`,
+# caches the directory by this directory's digest, and exports `<variable>` to
+# `cargo test`. A source is a huggingface.co URL at a 40-hex commit, or
+# `generate:<family>`, which runs `generate.py <family> <dir>` here.
+#
+# E1 reads one tiny random-weight encoder per family (ADR-1820). The weights and
+# configs are generated, because no licensed tiny-random checkpoint exists
+# (O-R7; see generate.py). The tokenizers are the real models' own, Apache-2.0:
+# all-MiniLM-L6-v2 at ADR-1875's revision, and ModernBERT-base.
+#
+# `scripts/tests/test_test_models.py` checks every line here.
+
+EMBED_TEST_MODEL_DIR_BERT tokenizer.json be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037 https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/tokenizer.json
+EMBED_TEST_MODEL_DIR_BERT tokenizer_config.json acb92769e8195aabd29b7b2137a9e6d6e25c476a4f15aa4355c233426c61576b https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/tokenizer_config.json
+EMBED_TEST_MODEL_DIR_BERT special_tokens_map.json 303df45a03609e4ead04bc3dc1536d0ab19b5358db685b6f3da123d05ec200e3 https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/special_tokens_map.json
+EMBED_TEST_MODEL_DIR_BERT config.json 94ef58657b655f6bab72fa1f20d211c8a430991b5d3dd61f5f675c23adffbabb generate:bert
+EMBED_TEST_MODEL_DIR_BERT model.safetensors 4fb0800f34fb654cb0ebb46388f6948599109bf557350923356b3434626085c0 generate:bert
+EMBED_TEST_MODEL_DIR_BERT 1_Pooling/config.json c4e9477ea96dc2893d0b63bf0f08058ba0369deb1bb1069c00057c69fac7df01 generate:bert
+
+EMBED_TEST_MODEL_DIR_MODERNBERT tokenizer.json 9fd55248d51d33976b324fc11592e28071da7d41e0e9401dfb7082e30574b7b1 https://huggingface.co/answerdotai/ModernBERT-base/resolve/8949b909ec900327062f0ebf497f51aef5e6f0c8/tokenizer.json
+EMBED_TEST_MODEL_DIR_MODERNBERT tokenizer_config.json 3cd2017ff46d0a527e5d39cae39272eccfa1f19bb9f89b05d166aab2e38354e2 https://huggingface.co/answerdotai/ModernBERT-base/resolve/8949b909ec900327062f0ebf497f51aef5e6f0c8/tokenizer_config.json
+EMBED_TEST_MODEL_DIR_MODERNBERT special_tokens_map.json ea97ecdbcc73713039d8d64dbb05e3689495c96657fbd9a18f5bed381be81049 https://huggingface.co/answerdotai/ModernBERT-base/resolve/8949b909ec900327062f0ebf497f51aef5e6f0c8/special_tokens_map.json
+EMBED_TEST_MODEL_DIR_MODERNBERT config.json 207febae01d5d541e8a6cb9ee5bebfc8a8eb11742e6d724b3669a39c78e88cd4 generate:modernbert
+EMBED_TEST_MODEL_DIR_MODERNBERT model.safetensors d51243eb9d590ab803a9cfa3eb79bb5533e8b8fb3f80ee692163e1b80bcaf557 generate:modernbert
+EMBED_TEST_MODEL_DIR_MODERNBERT 1_Pooling/config.json c4e9477ea96dc2893d0b63bf0f08058ba0369deb1bb1069c00057c69fac7df01 generate:modernbert
