@@ -65,24 +65,26 @@ mount --bind "$1/shared" /etc/yadgar/config/shared
 exec "$2""#;
 
 /// The environment the chart's `deployment.yaml` renders for a cleartext
-/// deployment, with loopback addresses.
+/// deployment, with loopback addresses and the tiny BERT test encoder.
 ///
 /// Port 0 on both listeners, because the cases in a target run in parallel.
-/// `EMBED_DB_HOST` is an address rather than a name, so no case depends on DNS:
-/// the dial is lazy (ADR-0532), so nothing needs to answer on it. Both
-/// `*_TLS_ENABLED` are stated as `"0"` rather than left absent.
+/// `LISTEN_TLS_ENABLED` is stated as `"0"` rather than left absent.
+///
+/// **THE MODEL IS REAL, AND ITS DIGEST IS COMPUTED HERE, NOT BY THE CRATE.**
+/// Boot refuses a model whose manifest digest differs from
+/// `EMBED_MODEL_SHA256`, so every case that boots needs the right one. It is
+/// derived by [`manifest_digest`], written in this file from the plan's
+/// definition, so a crate that hashed the wrong thing would disagree with it.
 pub fn cleartext_env() -> Vec<(&'static str, &'static str)> {
+    let dir = test_model_dir(BERT);
+    let digest = manifest_digest(&dir);
     vec![
-        ("EMBED_DB_HOST", "127.0.0.1"),
-        ("EMBED_DB_PORT", "50051"),
         ("LISTEN", "127.0.0.1:0"),
         ("METRICS_LISTEN", "127.0.0.1:0"),
         ("LISTEN_TLS_ENABLED", "0"),
         // REQUIRED with no default (ADR-0854, B-U5), at `off` exactly as
         // `chart/ci/values.yaml` states it.
         ("LISTEN_TLS_CLIENT_AUTH", "off"),
-        ("EMBED_DB_TLS_ENABLED", "0"),
-        ("EMBED_DB_REQUEST_TIMEOUT_SECONDS", "14"),
         // THE LISTENER'S PROTOCOL LIMITS (ADR-1006): required, no compiled-in
         // default, at the `server.limits` defaults `chart/values.yaml` ships.
         // Without them every case here would be a refused boot.
@@ -91,7 +93,94 @@ pub fn cleartext_env() -> Vec<(&'static str, &'static str)> {
         ("LISTEN_KEEPALIVE_TIMEOUT_SECS", "10"),
         ("LISTEN_MAX_HEADER_LIST_BYTES", "16384"),
         ("LISTEN_MAX_CONNECTION_AGE_SECS", "1800"),
+        // THE MODEL AND THE POOL (E1): eight variables, none with a default.
+        ("EMBED_MODEL_DIR", leak(dir.display().to_string())),
+        ("EMBED_MODEL_ID", "test/tiny-bert"),
+        ("EMBED_MODEL_FAMILY", "bert"),
+        (
+            "EMBED_MODEL_REVISION",
+            "0000000000000000000000000000000000000000",
+        ),
+        ("EMBED_MODEL_SHA256", leak(digest)),
+        ("EMBED_INFERENCE_THREADS", "2"),
+        ("EMBED_INFERENCE_CONCURRENCY", "1"),
+        ("EMBED_INFERENCE_BATCH_SIZE", "8"),
     ]
+}
+
+/// `cleartext_env` with `key` set to `value`, or removed when `value` is `None`.
+pub fn env_with(key: &str, value: Option<&'static str>) -> Vec<(&'static str, &'static str)> {
+    let mut env: Vec<_> = cleartext_env()
+        .into_iter()
+        .filter(|(k, _)| *k != key)
+        .collect();
+    if let Some(value) = value {
+        let key = cleartext_env()
+            .into_iter()
+            .map(|(k, _)| k)
+            .find(|k| *k == key)
+            .unwrap_or_else(|| panic!("{key} is not a variable cleartext_env sets"));
+        env.push((key, value));
+    }
+    env
+}
+
+/// The variable naming the tiny BERT test encoder (P13, ADR-1820).
+pub const BERT: &str = "EMBED_TEST_MODEL_DIR_BERT";
+/// The variable naming the tiny ModernBERT test encoder.
+pub const MODERNBERT: &str = "EMBED_TEST_MODEL_DIR_MODERNBERT";
+
+/// The directory `var` names. **FAILS, NEVER SKIPS, WHEN IT IS UNSET**
+/// (ADR-0650, ADR-1659): CI exports both from `.github/test-models/manifest`,
+/// and a suite that passed without a model would certify nothing.
+pub fn test_model_dir(var: &str) -> PathBuf {
+    match std::env::var_os(var) {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => panic!(
+            "{var} is not set. The model tests read the tiny random-weight encoders \
+             from EMBED_TEST_MODEL_DIR_BERT and EMBED_TEST_MODEL_DIR_MODERNBERT, and fail \
+             rather than skip without them. CI exports both from \
+             .github/test-models/manifest; locally, build each directory from that file \
+             (generate.py for the weights, the pinned URLs for the tokenizer)."
+        ),
+    }
+}
+
+/// The files the loader reads, relative to the model directory (Design,
+/// Rank: "one line per file the loader reads").
+pub const MANIFEST_FILES: [&str; 4] = [
+    "1_Pooling/config.json",
+    "config.json",
+    "model.safetensors",
+    "tokenizer.json",
+];
+
+/// The manifest digest of `dir`, as the plan defines it: one line
+/// `<sha256 of the file>  <path relative to the model directory>` per file,
+/// sorted by path, joined with `\n`, then SHA-256 of that text, lowercase hex.
+pub fn manifest_digest(dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let mut paths = MANIFEST_FILES.to_vec();
+    paths.sort_unstable();
+    let lines: Vec<String> = paths
+        .iter()
+        .map(|p| {
+            let bytes = std::fs::read(dir.join(p))
+                .unwrap_or_else(|e| panic!("{} could not be read: {e}", dir.join(p).display()));
+            format!("{}  {p}", hex(&Sha256::digest(&bytes)))
+        })
+        .collect();
+    hex(&Sha256::digest(lines.join("\n").as_bytes()))
+}
+
+/// Lowercase hex.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A `'static` copy, for the `&'static str` environment the harness takes.
+fn leak(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
 }
 
 /// One line the binary wrote, and which stream it came from.
