@@ -11,52 +11,14 @@
 
 mod support;
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
-use support::{manifest_digest, test_model_dir, BERT, MODERNBERT};
-use yadgar_embed::model::{self, Family, Settings};
+use support::{manifest_digest, test_model_dir, Scratch, BERT, MODERNBERT};
+use yadgar_embed::model::{self, Family, Pooling, Settings};
 
 /// The settings a deployment renders, for the model in `dir`.
 fn settings(dir: &Path, family: Family, sha256: &str) -> Settings {
-    let vars = [
-        ("EMBED_MODEL_DIR", dir.display().to_string()),
-        ("EMBED_MODEL_ID", "test/tiny".to_string()),
-        ("EMBED_MODEL_FAMILY", family.to_string()),
-        ("EMBED_MODEL_REVISION", "abc123".to_string()),
-        ("EMBED_MODEL_SHA256", sha256.to_string()),
-        ("EMBED_INFERENCE_THREADS", "2".to_string()),
-        ("EMBED_INFERENCE_CONCURRENCY", "1".to_string()),
-        ("EMBED_INFERENCE_BATCH_SIZE", "8".to_string()),
-    ];
-    Settings::from_lookup(|k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone()))
-        .expect("a complete configuration")
-}
-
-/// A scratch copy of a model directory, deleted on drop.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn copy_of(source: &Path) -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "yadgar-embed-model-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        for file in support::MANIFEST_FILES {
-            let to = root.join(file);
-            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
-            std::fs::copy(source.join(file), &to).unwrap();
-        }
-        Self(root)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+    support::settings(dir, family, sha256, 8)
 }
 
 /// One hex digit changed: the smallest difference a digest can have.
@@ -215,4 +177,159 @@ fn the_modernbert_adapter_loads_the_published_checkpoint_layout() {
     ))
     .unwrap_or_else(|e| panic!("the published layout must load: {e}"));
     assert_eq!(loaded.info().dimension, 32);
+}
+
+/// AN EMPTY MODEL DIRECTORY REFUSES THE BOOT, NAMING THE FIRST MISSING
+/// MANIFEST FILE BY PATH (E2; O-R10, #1369 variant A2). An image volume over
+/// an artifact containerd cannot unpack mounts EMPTY with no error, so an
+/// empty directory is a real deployment state, not a hypothetical one.
+///
+/// MUTATION: make `ModelFiles::read` skip a file it cannot read, and this case
+/// fails at the digest instead, naming no path.
+#[test]
+fn an_empty_model_directory_is_refused_naming_the_first_missing_file() {
+    let scratch = Scratch::empty();
+    let error = model::load(&settings(&scratch.0, Family::Bert, &"0".repeat(64)))
+        .expect_err("an empty model directory must refuse the boot")
+        .to_string();
+    let first = scratch.0.join("1_Pooling/config.json");
+    assert!(
+        error.contains(&first.display().to_string()),
+        "names the first manifest file, sorted: {error}"
+    );
+}
+
+/// The `1_Pooling/config.json` of a tiny encoder, with the given modes on.
+fn pooling_module(modes: &[&str], width: u64) -> String {
+    let mut module = serde_json::json!({
+        "pooling_mode_cls_token": false,
+        "pooling_mode_mean_tokens": false,
+        "pooling_mode_max_tokens": false,
+        "pooling_mode_mean_sqrt_len_tokens": false,
+        "word_embedding_dimension": width,
+    });
+    for mode in modes {
+        module[*mode] = serde_json::json!(true);
+    }
+    module.to_string()
+}
+
+/// THE POOLING IS THE ONE THE MODEL'S FILES NAME (#1376 item 1). Both tiny
+/// encoders ship mean pooling; a copy whose module turns on the CLS token
+/// loads as `Cls`.
+///
+/// MUTATION m7: swap `Pooling::Mean` and `Pooling::Cls` in `model::pooling`,
+/// and both halves fail.
+#[test]
+fn the_pooling_is_the_one_the_pooling_module_names() {
+    for (var, family) in support::FAMILIES {
+        let dir = test_model_dir(var);
+        assert_eq!(
+            support::load_dir(&dir, family).pooling(),
+            Pooling::Mean,
+            "{var}"
+        );
+        let scratch = Scratch::copy_of(&dir);
+        scratch.write(
+            "1_Pooling/config.json",
+            &pooling_module(&["pooling_mode_cls_token"], 32),
+        );
+        assert_eq!(
+            support::load_dir(&scratch.0, family).pooling(),
+            Pooling::Cls,
+            "{var}"
+        );
+    }
+}
+
+/// A pooling module that turns on two modes, or none, or one this build does
+/// not pool by, is refused naming the module's path.
+#[test]
+fn a_pooling_module_with_other_than_one_supported_mode_is_refused() {
+    let dir = test_model_dir(BERT);
+    for modes in [
+        &["pooling_mode_mean_tokens", "pooling_mode_cls_token"][..],
+        &[][..],
+        &["pooling_mode_max_tokens"][..],
+    ] {
+        let scratch = Scratch::copy_of(&dir);
+        scratch.write("1_Pooling/config.json", &pooling_module(modes, 32));
+        let error = model::load(&settings(
+            &scratch.0,
+            Family::Bert,
+            &manifest_digest(&scratch.0),
+        ))
+        .expect_err("refused")
+        .to_string();
+        assert!(
+            error.contains(
+                &scratch
+                    .0
+                    .join("1_Pooling/config.json")
+                    .display()
+                    .to_string()
+            ),
+            "{modes:?}: {error}"
+        );
+    }
+}
+
+/// The pooling module's width must be the encoder's `hidden_size`: a vector
+/// of another length would be reported under the wrong `dimensions`.
+#[test]
+fn a_pooling_width_other_than_the_hidden_size_is_refused_naming_both() {
+    let scratch = Scratch::copy_of(&test_model_dir(BERT));
+    scratch.write(
+        "1_Pooling/config.json",
+        &pooling_module(&["pooling_mode_mean_tokens"], 33),
+    );
+    let error = model::load(&settings(
+        &scratch.0,
+        Family::Bert,
+        &manifest_digest(&scratch.0),
+    ))
+    .expect_err("refused")
+    .to_string();
+    assert!(error.contains("33") && error.contains("32"), "{error}");
+}
+
+/// THE OPTIONAL FILES ARE IN THE DIGEST WHEN PRESENT (E2, O-R10 (g)): the
+/// prompts and the sequence limit change what a vector is, so a model that
+/// gained either under the old digest is refused.
+#[test]
+fn an_optional_file_the_loader_reads_is_in_the_digest() {
+    let source = test_model_dir(BERT);
+    let before = manifest_digest(&source);
+    for (file, contents) in [
+        (
+            "config_sentence_transformers.json",
+            r#"{"prompts": {"query": "query: "}}"#,
+        ),
+        ("sentence_bert_config.json", r#"{"max_seq_length": 16}"#),
+    ] {
+        let scratch = Scratch::copy_of(&source);
+        scratch.write(file, contents);
+        let error = model::load(&settings(&scratch.0, Family::Bert, &before))
+            .err()
+            .unwrap_or_else(|| panic!("{file} added under the old digest must refuse"))
+            .to_string();
+        assert!(error.contains(&before), "{file}: {error}");
+        support::load_dir(&scratch.0, Family::Bert);
+    }
+}
+
+/// A sequence limit longer than the encoder's position table is refused: the
+/// encoder could not embed a text that long.
+#[test]
+fn a_sequence_limit_past_the_position_table_is_refused() {
+    let scratch = Scratch::copy_of(&test_model_dir(BERT));
+    scratch.write("sentence_bert_config.json", r#"{"max_seq_length": 513}"#);
+    let error = model::load(&settings(
+        &scratch.0,
+        Family::Bert,
+        &manifest_digest(&scratch.0),
+    ))
+    .expect_err("refused")
+    .to_string();
+    assert!(error.contains("513") && error.contains("512"), "{error}");
 }

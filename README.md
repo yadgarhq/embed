@@ -4,8 +4,9 @@ The **embed** module: one text-embedding model, loaded at boot, served over
 `yadgar.embed.v1.EmbedService` (ADR-1652). `recall` calls it to embed a query
 (ADR-1664). Stage E1 of
 [`plans/the-recall-module.md`](https://github.com/yadgarhq/docs/blob/main/plans/the-recall-module.md)
-ships the skeleton: boot, TLS, the model load and its digest check. `Embed`
-answers `UNIMPLEMENTED` until E2.
+shipped the skeleton: boot, TLS, the model load and its digest check. Stage E2
+serves `Embed`: L2-normalised vectors in request order, on a bounded blocking
+pool, under the caller's deadline.
 
 Decisions in [`yadgarhq/docs`](https://github.com/yadgarhq/docs): ADR-1654
 (candle, pure Rust), ADR-1658 (the digest check at boot), ADR-1659 (tiny test
@@ -27,7 +28,9 @@ and `artifact` (ADR-1820). No source file names a model;
   copies a model file.
 - **Boot checks the files.** The binary reads every file the loader uses
   (`config.json`, `model.safetensors`, `tokenizer.json`,
-  `1_Pooling/config.json`), and recomputes the manifest digest: one line
+  `1_Pooling/config.json`, and `config_sentence_transformers.json` and
+  `sentence_bert_config.json` when the model ships them), and recomputes the
+  manifest digest: one line
   `<sha256>  <path>` per file, sorted by path, joined with `\n`, then SHA-256 of
   that text. A digest that differs from `model.digest` (`EMBED_MODEL_SHA256`)
   refuses the boot, naming the directory and both digests.
@@ -39,6 +42,33 @@ and `artifact` (ADR-1820). No source file names a model;
 - **No native runtime.** The crate links no `ort`, `onig`, `torch-sys` or `tch`,
   and `esaxx-rs` has no `cpp` feature (D63, ADR-1654). `tests/assembly.rs` reads
   the dependency graph with `cargo tree` to hold that.
+
+## `Embed`
+
+- **Bounds.** A request needs a `Scope` and a kind of `QUERY` or `DOCUMENT`. It
+  carries 1 to 64 texts, and no text is empty. Any other request is
+  `INVALID_ARGUMENT`, and no inference runs.
+- **The prefix is the model's own.** A text gets its kind's prompt from
+  `config_sentence_transformers.json` (`prompts.query`; `prompts.document`, or
+  else `prompts.passage`). A model with no such file gets no prefix. No code
+  table names a prefix (ADR-1820).
+- **The sequence limit is the model's own.** It is `sentence_bert_config.json`
+  `max_seq_length` when the model ships it, else `config.json`
+  `max_position_embeddings`. A longer text is cut to the limit and marked
+  `truncated`. The limit in `tokenizer.json` is not used.
+- **Sub-batches.** One forward pass holds at most
+  `EMBED_INFERENCE_BATCH_SIZE` texts, padded to its own longest text, so the
+  peak memory follows the sub-batch and not the request (#1341).
+- **The pool.** `EMBED_INFERENCE_CONCURRENCY` permits, and a rayon pool of
+  `EMBED_INFERENCE_THREADS` threads for candle. Inference runs on a blocking
+  thread, never on a tokio worker. A request that finds no permit before its
+  `grpc-timeout` answers `DEADLINE_EXCEEDED`, 50 ms before the deadline, so
+  that tonic's own timer (which answers `CANCELLED`) does not fire first.
+- **Parity.** `examples/parity.rs` compares the vectors of the model in
+  `EMBED_PARITY_MODEL_DIR` with a reference file, and measures the peak memory
+  of 64 texts at the sequence limit. Run it by hand before each model change
+  and each release (ADR-1659). `tests/parity_example.rs` runs it on the tiny
+  model in CI; that proves the comparator only.
 
 ## It holds no store and calls no other module
 

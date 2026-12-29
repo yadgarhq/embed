@@ -12,7 +12,10 @@
 //! 3. checks `config.json`'s `model_type` against the family, so a model is
 //!    never fed to the wrong adapter;
 //! 4. reads the pooling module, whose width is the vector's dimension;
-//! 5. builds the tokenizer and the family's encoder ([`adapter`]).
+//! 5. reads the prompts and the sequence limit the model's files state, when
+//!    they ship them (E2, O-R10 (g));
+//! 6. builds the tokenizer, truncating at that limit and padding nothing, and
+//!    the family's encoder ([`adapter`]).
 //!
 //! The model is on a local volume when the process starts, so it is not a lazy
 //! dependency: every failure here refuses the boot.
@@ -26,11 +29,11 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 pub use adapter::Encoder;
-pub use files::{ModelFiles, MANIFEST_FILES};
+pub use files::{ModelFiles, MANIFEST_FILES, OPTIONAL_FILES};
 pub use settings::{
     Family, Settings, SettingsError, INFERENCE_BATCH_SIZE, INFERENCE_CONCURRENCY,
-    INFERENCE_THREADS, MAX_BATCH_SIZE, MODEL_DIR, MODEL_FAMILY, MODEL_ID, MODEL_REVISION,
-    MODEL_SHA256, VARIABLES,
+    INFERENCE_THREADS, MAX_BATCH_SIZE, MAX_CONCURRENCY, MAX_THREADS, MODEL_DIR, MODEL_FAMILY,
+    MODEL_ID, MODEL_REVISION, MODEL_SHA256, VARIABLES,
 };
 
 /// What boot knows about the loaded model: what the boot log names and what
@@ -54,14 +57,29 @@ pub enum Pooling {
     Cls,
 }
 
-/// A loaded model: its description, its tokenizer, its encoder and its
-/// pooling.
+/// The prefixes a text gets before it is tokenized, by kind: the
+/// sentence-transformers `prompts` in `config_sentence_transformers.json`
+/// (O-R10 (g)). NEVER a table keyed by model id (ADR-1820): a model whose
+/// files state no prompt gets none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Prompts {
+    /// `prompts.query`.
+    pub query: String,
+    /// `prompts.document`, or else `prompts.passage`.
+    pub document: String,
+}
+
+/// A loaded model: its description, its tokenizer, its encoder, its pooling,
+/// its prompts and its sequence limit.
 #[derive(Debug)]
 pub struct Model {
     info: ModelInfo,
     tokenizer: tokenizers::Tokenizer,
     encoder: Encoder,
     pooling: Pooling,
+    prompts: Prompts,
+    max_tokens: usize,
+    pad_id: u32,
 }
 
 impl Model {
@@ -79,6 +97,22 @@ impl Model {
 
     pub fn pooling(&self) -> Pooling {
         self.pooling
+    }
+
+    pub fn prompts(&self) -> &Prompts {
+        &self.prompts
+    }
+
+    /// The sequence limit in tokens, special tokens included: a longer text is
+    /// truncated to it and marked.
+    pub fn max_tokens(&self) -> usize {
+        self.max_tokens
+    }
+
+    /// The id a sub-batch pads a shorter text with (`config.json`'s
+    /// `pad_token_id`). The attention mask hides it.
+    pub fn pad_id(&self) -> u32 {
+        self.pad_id
     }
 }
 
@@ -142,13 +176,9 @@ pub fn load(settings: &Settings) -> Result<Model, LoadError> {
     }
     let (pooling, dimension) = pooling(&files, &config)?;
 
-    let tokenizer =
-        tokenizers::Tokenizer::from_bytes(files.get("tokenizer.json")).map_err(|e| {
-            LoadError::Invalid {
-                path: files.path("tokenizer.json"),
-                reason: e.to_string(),
-            }
-        })?;
+    let prompts = prompts(&files)?;
+    let (max_tokens, pad_id) = limits(&files, &config)?;
+    let tokenizer = tokenizer(&files, max_tokens)?;
     let weights = files.take("model.safetensors");
     let encoder =
         adapter::load(settings.family, config, weights).map_err(|reason| LoadError::Invalid {
@@ -167,7 +197,107 @@ pub fn load(settings: &Settings) -> Result<Model, LoadError> {
         tokenizer,
         encoder,
         pooling,
+        prompts,
+        max_tokens,
+        pad_id,
     })
+}
+
+/// The tokenizer, truncating at `max_tokens` and padding nothing: a published
+/// `tokenizer.json` may carry its own truncation and a fixed padding length,
+/// and neither is the model's sequence limit. Inference pads each sub-batch to
+/// its own longest text.
+fn tokenizer(files: &ModelFiles, max_tokens: usize) -> Result<tokenizers::Tokenizer, LoadError> {
+    let invalid = |reason: String| LoadError::Invalid {
+        path: files.path("tokenizer.json"),
+        reason,
+    };
+    let mut tokenizer = tokenizers::Tokenizer::from_bytes(files.get("tokenizer.json"))
+        .map_err(|e| invalid(e.to_string()))?;
+    tokenizer.with_padding(None);
+    tokenizer
+        .with_truncation(Some(tokenizers::TruncationParams {
+            max_length: max_tokens,
+            ..Default::default()
+        }))
+        .map_err(|e| invalid(format!("cannot truncate at {max_tokens} tokens: {e}")))?;
+    Ok(tokenizer)
+}
+
+/// The prompts `config_sentence_transformers.json` states, if the model ships
+/// it. A prompt that is not a string is refused rather than ignored.
+fn prompts(files: &ModelFiles) -> Result<Prompts, LoadError> {
+    const FILE: &str = "config_sentence_transformers.json";
+    let Some(bytes) = files.optional(FILE) else {
+        return Ok(Prompts::default());
+    };
+    let invalid = |reason: String| LoadError::Invalid {
+        path: files.path(FILE),
+        reason,
+    };
+    let module: Value =
+        serde_json::from_slice(bytes).map_err(|e| invalid(format!("not JSON: {e}")))?;
+    let prompts = module.get("prompts").cloned().unwrap_or(Value::Null);
+    let prompt = |key: &str| -> Result<Option<String>, LoadError> {
+        match prompts.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(p)) => Ok(Some(p.clone())),
+            Some(other) => Err(invalid(format!("prompts.{key} is {other}, not a string"))),
+        }
+    };
+    Ok(Prompts {
+        query: prompt("query")?.unwrap_or_default(),
+        document: match prompt("document")? {
+            Some(p) => p,
+            None => prompt("passage")?.unwrap_or_default(),
+        },
+    })
+}
+
+/// The sequence limit and the pad id. The limit is `sentence_bert_config.json`'s
+/// `max_seq_length` when the model ships it, else `config.json`'s
+/// `max_position_embeddings`; it may not pass the position table.
+fn limits(files: &ModelFiles, config: &Value) -> Result<(usize, u32), LoadError> {
+    const FILE: &str = "sentence_bert_config.json";
+    let config_invalid = |reason: String| LoadError::Invalid {
+        path: files.path("config.json"),
+        reason,
+    };
+    let positions = config
+        .get("max_position_embeddings")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| config_invalid("it states no max_position_embeddings".to_string()))?;
+    let pad_id = config
+        .get("pad_token_id")
+        .and_then(Value::as_u64)
+        .and_then(|p| u32::try_from(p).ok())
+        .ok_or_else(|| config_invalid("it states no pad_token_id".to_string()))?;
+    let limit = match files.optional(FILE) {
+        None => positions,
+        Some(bytes) => {
+            let invalid = |reason: String| LoadError::Invalid {
+                path: files.path(FILE),
+                reason,
+            };
+            let module: Value =
+                serde_json::from_slice(bytes).map_err(|e| invalid(format!("not JSON: {e}")))?;
+            let limit = module
+                .get("max_seq_length")
+                .and_then(Value::as_u64)
+                .filter(|n| *n >= 2)
+                .ok_or_else(|| invalid("it states no max_seq_length of at least 2".to_string()))?;
+            if limit > positions {
+                return Err(invalid(format!(
+                    "its max_seq_length {limit} passes config.json's max_position_embeddings \
+                     {positions}"
+                )));
+            }
+            limit
+        }
+    };
+    let limit = usize::try_from(limit)
+        .map_err(|_| config_invalid(format!("the sequence limit {limit} is too large")))?;
+    Ok((limit, pad_id))
 }
 
 /// A manifest file parsed as JSON.

@@ -488,10 +488,14 @@ spec:
           configMap:
             name: shared
         # THE MODEL ARTIFACT, PULLED BY DIGEST BEFORE THE CONTAINER STARTS
-        # (ADR-1820, O-R10 options (a) and (c)). An `image` volume: kubelet
+        # (ADR-1820, O-R10 options (a) and (c')). An `image` volume: kubelet
         # pulls the OCI artifact `model.artifact` names and mounts its files
         # read-only, so the image holds no weights, no init container is
         # needed, and a model swap is a values change with no image rebuild.
+        # The artifact is IMAGE-SHAPED (c'): a FROM-scratch image with a
+        # standard image config and one tar layer. containerd mounts a
+        # weights-only artifact with a custom media type EMPTY, with no
+        # error (#1369), and then boot refuses the first missing model file.
         # `model.artifact` is pinned by its OCI content digest
         # (`<repository>@sha256:<64 hex>`, schema-checked); the binary then
         # checks the FILE-manifest digest, `model.digest`, against what it

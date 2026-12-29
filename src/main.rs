@@ -15,7 +15,11 @@
 //! listening in cleartext instead is the silent downgrade that rule exists to
 //! remove, so there is no path here that does it.
 
+use std::sync::Arc;
+
+use yadgar_embed::infer::Inference;
 use yadgar_embed::model::{self, Settings};
+use yadgar_embed::pool::Pool;
 use yadgar_embed::rotate;
 use yadgar_embed::serve;
 
@@ -124,11 +128,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         "embed model loaded"
     );
 
+    // THE POOL (E2): the permits and the threads inference runs on. A pool
+    // that cannot be built refuses the boot, like the model.
+    let pool = Pool::new(settings.threads, settings.concurrency).map_err(|e| e.to_string())?;
+    let embed = yadgar_embed::service::Embed::new(
+        Arc::new(Inference::new(model, settings.batch_size)),
+        pool,
+    );
+
     let config = rotate::Configuration::mounted();
     let watch_inputs = rotate::watch_set(tls.as_ref(), &config);
     let schedule = config.schedule().map_err(|e| e.to_string())?;
 
-    boot::serve_until_drained(server, tls, model, watch_inputs, schedule).await
+    boot::serve_until_drained(server, tls, embed, watch_inputs, schedule).await
 }
 
 #[cfg(test)]

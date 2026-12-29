@@ -29,6 +29,14 @@ pub const INFERENCE_BATCH_SIZE: &str = "EMBED_INFERENCE_BATCH_SIZE";
 /// The largest sub-batch: the request limit, 64 texts (#1341).
 pub const MAX_BATCH_SIZE: usize = 64;
 
+/// The most inference threads, and the chart schema's `inferenceThreads`
+/// `maximum`: the binary refuses nothing the chart admits, and admits nothing
+/// the chart refuses (`tests/boot.rs` reads the schema).
+pub const MAX_THREADS: usize = 1024;
+
+/// The most inference permits: `inferenceConcurrency`'s schema `maximum`.
+pub const MAX_CONCURRENCY: usize = 1024;
+
 /// Each variable and the chart value that renders it, in the order boot reads
 /// them. `Settings::from_lookup` reads them by index, in this order.
 pub const VARIABLES: [(&str, &str); 8] = [
@@ -164,8 +172,8 @@ impl Settings {
         {
             return Err(SettingsError::Digest { value: sha256 });
         }
-        let threads = number(VARIABLES[5], &get(5)?, usize::MAX)?;
-        let concurrency = number(VARIABLES[6], &get(6)?, usize::MAX)?;
+        let threads = number(VARIABLES[5], &get(5)?, MAX_THREADS)?;
+        let concurrency = number(VARIABLES[6], &get(6)?, MAX_CONCURRENCY)?;
         let batch_size = number(VARIABLES[7], &get(7)?, MAX_BATCH_SIZE)?;
         Ok(Self {
             dir,
@@ -192,11 +200,7 @@ fn number(
             var,
             chart,
             value: value.to_string(),
-            wanted: if max == usize::MAX {
-                "a whole number of at least 1".to_string()
-            } else {
-                format!("a whole number from 1 to {max}")
-            },
+            wanted: format!("a whole number from 1 to {max}"),
         }),
     }
 }
