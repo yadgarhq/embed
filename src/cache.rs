@@ -71,6 +71,8 @@ pub struct VectorCache {
     /// The hop as configured; `None` when the cache is disabled, which has
     /// no hop and read no file.
     valkey: Option<ValkeyConfig>,
+    /// The largest payload the library writes; `None` when disabled.
+    max_entry_bytes: Option<usize>,
 }
 
 impl VectorCache {
@@ -91,11 +93,13 @@ impl VectorCache {
         }
         let valkey = ValkeyConfig::from_lookup(lookup)?;
         let (ns, kind) = names();
+        let max_entry_bytes = Some(settings.max_entry_bytes());
         Ok(Self {
             cache: Cache::new(ns.clone(), settings, valkey.clone()),
             ns,
             kind,
             valkey: Some(valkey),
+            max_entry_bytes,
         })
     }
 
@@ -107,12 +111,33 @@ impl VectorCache {
             ns,
             kind,
             valkey: None,
+            max_entry_bytes: None,
         }
     }
 
     /// Whether the cache is enabled.
     pub fn enabled(&self) -> bool {
         self.valkey.is_some()
+    }
+
+    /// Whether one vector of `dimension` values fits the entry cap. The
+    /// library drops a payload over `EMBED_CACHE_MAX_ENTRY_BYTES` and counts
+    /// it `too_large`, so an enabled cache too small for the loaded model
+    /// would drop every write without a word: boot refuses it instead,
+    /// naming the variable. A disabled cache checks nothing.
+    pub fn check_dimension(&self, dimension: usize) -> Result<(), String> {
+        let Some(cap) = self.max_entry_bytes else {
+            return Ok(());
+        };
+        let needed = payload_len(dimension);
+        if needed <= cap {
+            return Ok(());
+        }
+        Err(format!(
+            "EMBED_CACHE_MAX_ENTRY_BYTES: is {cap}, and one vector of the loaded model \
+             ({dimension} dimensions) is {needed} bytes, so every write would be dropped. \
+             Raise cache.maxEntryBytes to at least {needed}, or disable the cache."
+        ))
     }
 
     /// The key of one text: the checkpoint digest, the kind, the text.
@@ -183,10 +208,15 @@ impl VectorCache {
     }
 }
 
+/// The length of the payload of one vector of `dimension` values.
+pub fn payload_len(dimension: usize) -> usize {
+    FRAME_LEN + 4 * dimension
+}
+
 /// The payload of one vector.
 pub fn encode(embedded: &Embedded) -> Vec<u8> {
     let dimension = u32::try_from(embedded.values.len()).unwrap_or(u32::MAX);
-    let mut bytes = Vec::with_capacity(FRAME_LEN + 4 * embedded.values.len());
+    let mut bytes = Vec::with_capacity(payload_len(embedded.values.len()));
     bytes.extend_from_slice(&dimension.to_be_bytes());
     for value in &embedded.values {
         bytes.extend_from_slice(&value.to_be_bytes());
@@ -339,6 +369,31 @@ mod tests {
             let err = VectorCache::from_lookup(&vars(&rest)).expect_err(missing);
             assert_eq!(err.variable(), missing);
         }
+    }
+
+    /// AN ENTRY THE CAP WOULD DROP REFUSES THE BOOT. A vector of `dimension`
+    /// values is `4 * dimension + 5` bytes; an enabled cache whose
+    /// `maxEntryBytes` is below that would drop every write. A disabled cache
+    /// checks nothing.
+    #[tokio::test]
+    async fn an_enabled_cache_refuses_a_dimension_its_entry_cap_cannot_hold() {
+        assert_eq!(payload_len(32), encode(&vector(&[0.0; 32], false)).len());
+        let mut enabled = DISABLED.to_vec();
+        enabled[0] = ("EMBED_CACHE_ENABLED", "1");
+        enabled.extend([
+            ("YADGAR_VALKEY_ADDR", "127.0.0.1:1"),
+            ("VALKEY_TLS_ENABLED", "0"),
+        ]);
+        for (cap, ok) in [("133", true), ("132", false)] {
+            enabled[2] = ("EMBED_CACHE_MAX_ENTRY_BYTES", cap);
+            let cache = VectorCache::from_lookup(&vars(&enabled)).expect("enabled parses");
+            let checked = cache.check_dimension(32);
+            assert_eq!(checked.is_ok(), ok, "cap {cap}: {checked:?}");
+            if let Err(why) = checked {
+                assert!(why.starts_with("EMBED_CACHE_MAX_ENTRY_BYTES: "), "{why}");
+            }
+        }
+        assert!(VectorCache::disabled().check_dimension(100_000).is_ok());
     }
 
     #[tokio::test]

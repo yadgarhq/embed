@@ -92,6 +92,25 @@ fn an_enabled_cache_with_no_valkey_address_refuses_the_boot() {
     assert!(line.starts_with("Error: YADGAR_VALKEY_ADDR: "), "{line}");
 }
 
+/// An enabled cache whose `maxEntryBytes` cannot hold one vector of the loaded
+/// model (the tiny model's 32 dimensions are 133 bytes) refuses the boot by
+/// name: otherwise every write would be dropped as too large, silently.
+#[test]
+fn an_enabled_cache_too_small_for_one_vector_refuses_the_boot() {
+    let mut env = env_with("EMBED_CACHE_ENABLED", Some("1"));
+    env.retain(|(k, _)| *k != "EMBED_CACHE_MAX_ENTRY_BYTES");
+    env.extend([
+        ("EMBED_CACHE_MAX_ENTRY_BYTES", "132"),
+        ("YADGAR_VALKEY_ADDR", "127.0.0.1:1"),
+        ("VALKEY_TLS_ENABLED", "0"),
+    ]);
+    let line = refusal(&env);
+    assert!(
+        line.starts_with("Error: EMBED_CACHE_MAX_ENTRY_BYTES: "),
+        "{line}"
+    );
+}
+
 #[test]
 fn an_unsupported_family_is_refused_before_any_model_file_is_read() {
     let mut env = env_with("EMBED_MODEL_FAMILY", Some("gpt2"));

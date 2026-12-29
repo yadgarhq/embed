@@ -741,6 +741,51 @@ impl Embedder for Gated {
     }
 }
 
+/// The real engine, one vector short: it drops the last vector it computed.
+struct Short {
+    inner: Arc<Inference>,
+}
+
+impl Embedder for Short {
+    fn info(&self) -> &ModelInfo {
+        self.inner.info()
+    }
+
+    fn embed(&self, kind: EmbedderKind, texts: &[String]) -> Result<Vec<Embedded>, InferError> {
+        let mut vectors = self.inner.embed(kind, texts)?;
+        vectors.pop();
+        Ok(vectors)
+    }
+}
+
+/// A MODEL THAT GIVES TOO FEW VECTORS IS REFUSED, NOT FLATTENED. Three texts,
+/// the middle one cached, so the two misses go to the model and its answer is
+/// merged back by index: the partial-hit path. The model gives one vector for
+/// the two misses. The call answers INTERNAL; it never returns two vectors for
+/// three texts.
+#[tokio::test]
+async fn a_model_that_gives_too_few_vectors_is_refused_internal() {
+    let inner = engine(BERT, Family::Bert, 8);
+    let embed = service(
+        Arc::new(Short {
+            inner: inner.clone(),
+        }),
+        live(1_000).await,
+    );
+    let texts = fresh(3);
+    seed(
+        &plan_key(&digest(&inner), EmbedKind::Query, &texts[1]),
+        payload(&sentinel(7.5, dim(&inner)), false),
+    )
+    .await;
+
+    let status = embed
+        .embed(Request::new(request(EmbedKind::Query, &texts)))
+        .await
+        .expect_err("two vectors for three texts must not answer OK");
+    assert_eq!(status.code(), Code::Internal, "{status:?}");
+}
+
 /// A REQUEST WHOSE EVERY TEXT IS CACHED ASKS FOR NO PERMIT. With the one
 /// permit held by a gated call, a call with no deadline whose texts are all
 /// seeded answers OK with the seeded vectors; the same call with one text

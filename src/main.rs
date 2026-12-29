@@ -138,6 +138,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // an unreachable Valkey never does (the library dials in the background).
     let cache = Arc::new(VectorCache::from_env().map_err(|e| refusal(&e))?);
     tracing::info!(enabled = cache.enabled(), "embed vector cache");
+    // AN ENTRY CAP TOO SMALL FOR ONE VECTOR is a deployment mistake: every
+    // write would be dropped as too large. Refused by name, like the rest.
+    cache.check_dimension(info.dimension)?;
     let embed = yadgar_embed::service::Embed::new(
         Arc::new(Inference::new(model, settings.batch_size)),
         pool,
