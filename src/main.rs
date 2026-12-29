@@ -17,6 +17,7 @@
 
 use std::sync::Arc;
 
+use yadgar_embed::cache::VectorCache;
 use yadgar_embed::infer::Inference;
 use yadgar_embed::model::{self, Settings};
 use yadgar_embed::pool::Pool;
@@ -131,13 +132,20 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // THE POOL (E2): the permits and the threads inference runs on. A pool
     // that cannot be built refuses the boot, like the model.
     let pool = Pool::new(settings.threads, settings.concurrency).map_err(|e| e.to_string())?;
+
+    // THE VECTOR CACHE (E3): its four settings, and the Valkey hop when it is
+    // enabled. A configuration mistake refuses the boot naming the variable;
+    // an unreachable Valkey never does (the library dials in the background).
+    let cache = Arc::new(VectorCache::from_env().map_err(|e| refusal(&e))?);
+    tracing::info!(enabled = cache.enabled(), "embed vector cache");
     let embed = yadgar_embed::service::Embed::new(
         Arc::new(Inference::new(model, settings.batch_size)),
         pool,
+        Arc::clone(&cache),
     );
 
     let config = rotate::Configuration::mounted();
-    let watch_inputs = rotate::watch_set(tls.as_ref(), &config);
+    let watch_inputs = rotate::watch_set(tls.as_ref(), &cache, &config);
     let schedule = config.schedule().map_err(|e| e.to_string())?;
 
     boot::serve_until_drained(server, tls, embed, watch_inputs, schedule).await

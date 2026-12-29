@@ -61,7 +61,10 @@ def test_the_eight_variables_render_from_the_values_that_name_them(tmp_path):
     pod = one(render(tmp_path, {"model": MODEL, **POOL}), "Deployment")["spec"]["template"]
     (container,) = pod["spec"]["containers"]
     env = {e["name"]: e.get("value") for e in container["env"]}
-    assert {k: v for k, v in env.items() if k.startswith("EMBED_")} == {
+    # The four `EMBED_CACHE_*` variables are E3's (`test_e3_cache_chart.py`).
+    assert {
+        k: v for k, v in env.items() if k.startswith(("EMBED_MODEL_", "EMBED_INFERENCE_"))
+    } == {
         "EMBED_MODEL_DIR": MODEL["dir"],
         "EMBED_MODEL_ID": MODEL["id"],
         "EMBED_MODEL_FAMILY": MODEL["family"],
