@@ -137,7 +137,7 @@ BOOLEAN_SWITCHES = ("tls.enabled",)
 # A TYPED, REQUIRED BOOLEAN THAT DOES SHIP A DEFAULT (E3): `cache.enabled`. The
 # binary requires `EMBED_CACHE_ENABLED` whether the cache is on or not, so the
 # schema requires and types the value that renders it; `values.yaml` ships
-# `false` until platform admits `embed` to Valkey.
+# `true` (CP3: platform admits `embed` to Valkey).
 REQUIRED_DEFAULTED_BOOLEAN = ("cache.enabled",)
 
 # THE TYPED MODEL LEAVES (E1). The plan rules their shape, so the schema types
@@ -910,7 +910,13 @@ def test_dropping_tls_required_degrades_the_bare_lint_message(tmp_path):
             "--strict",
             str(copy),
             "-f",
-            values_file(tmp_path, "e1-required", E1_REQUIRED),
+            values_file(
+                tmp_path,
+                "e1-required",
+                # `cache.enabled` ships true (CP3), so `valkey.tls.enabled`
+                # (no default) is stated too; the failure under test is `tls`'s.
+                {**E1_REQUIRED, "valkey": {"tls": {"enabled": True}}},
+            ),
         ],
         capture_output=True,
         text=True,
