@@ -10,7 +10,8 @@
 //! `<sha256 of the file>  <path relative to the model directory>` per file,
 //! sorted by path, joined with `\n` (no newline after the last), and the
 //! digest is the SHA-256 of that text in lowercase hex. It is the
-//! `checkpoint_sha256` the responses carry and the D17 `model_checkpoint_hash`.
+//! `checkpoint_sha256` the responses carry while no O-R10 (h) override is in
+//! effect (`model::checkpoint`), and the D17 `model_checkpoint_hash`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

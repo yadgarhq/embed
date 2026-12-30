@@ -375,3 +375,98 @@ fn the_overrides_in_effect_are_recorded_and_absent_ones_are_not() {
         }
     }
 }
+
+/// THE CHECKPOINT A MODEL REPORTS (`checkpoint_sha256`, ADR-1804): with no
+/// override it is the manifest digest, unchanged; with any it is the
+/// lowercase hex SHA-256 of `<digest> "\n" <canonical overrides>`, so two pods
+/// whose vectors differ never report the same value. The expected value is
+/// computed here from that definition, never by the crate.
+fn derived_checkpoint(digest: &str, overrides: &str) -> String {
+    use sha2::{Digest, Sha256};
+    support::hex(&Sha256::digest(format!("{digest}\n{overrides}").as_bytes()))
+}
+
+#[test]
+fn no_override_reports_the_manifest_digest_as_the_checkpoint() {
+    let dir = test_model_dir(BERT);
+    let loaded = support::load_dir(&dir, Family::Bert);
+    assert_eq!(loaded.info().checkpoint, manifest_digest(&dir));
+    assert_eq!(loaded.info().checkpoint, loaded.info().digest);
+}
+
+#[test]
+fn an_override_reports_the_derived_checkpoint_not_the_digest() {
+    let dir = test_model_dir(BERT);
+    let digest = manifest_digest(&dir);
+    for vars in [
+        vec![("EMBED_MODEL_QUERY_PROMPT", "")],
+        vec![("EMBED_MODEL_DOCUMENT_PROMPT", "d: ")],
+        vec![("EMBED_MODEL_MAX_SEQ_LENGTH", "16")],
+        vec![
+            ("EMBED_MODEL_QUERY_PROMPT", "q: "),
+            ("EMBED_MODEL_MAX_SEQ_LENGTH", "16"),
+        ],
+    ] {
+        let loaded = support::load_dir_with(&dir, Family::Bert, &vars);
+        let info = loaded.info();
+        assert_ne!(info.checkpoint, digest, "{vars:?}");
+        assert_eq!(
+            info.digest, digest,
+            "{vars:?}: the digest stays the manifest's"
+        );
+        let overrides = info.overrides.as_deref().expect("recorded");
+        assert_eq!(
+            info.checkpoint,
+            derived_checkpoint(&digest, overrides),
+            "{vars:?}"
+        );
+        assert_eq!(info.checkpoint.len(), 64, "{vars:?}");
+        assert!(
+            info.checkpoint
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{vars:?}: lowercase hex"
+        );
+    }
+}
+
+#[test]
+fn two_different_overrides_report_two_different_checkpoints() {
+    let dir = test_model_dir(BERT);
+    let variants = [
+        vec![("EMBED_MODEL_QUERY_PROMPT", "")],
+        vec![("EMBED_MODEL_QUERY_PROMPT", "q: ")],
+        vec![("EMBED_MODEL_DOCUMENT_PROMPT", "")],
+        vec![("EMBED_MODEL_MAX_SEQ_LENGTH", "16")],
+        vec![("EMBED_MODEL_MAX_SEQ_LENGTH", "32")],
+    ];
+    let checkpoints: Vec<String> = variants
+        .iter()
+        .map(|v| {
+            support::load_dir_with(&dir, Family::Bert, v)
+                .info()
+                .checkpoint
+                .clone()
+        })
+        .collect();
+    for (i, x) in checkpoints.iter().enumerate() {
+        for y in &checkpoints[i + 1..] {
+            assert_ne!(x, y, "two different overrides report one checkpoint");
+        }
+    }
+}
+
+#[test]
+fn the_same_overrides_in_another_order_report_the_same_checkpoint() {
+    let dir = test_model_dir(BERT);
+    let a = [
+        ("EMBED_MODEL_QUERY_PROMPT", "q: "),
+        ("EMBED_MODEL_DOCUMENT_PROMPT", "d: "),
+        ("EMBED_MODEL_MAX_SEQ_LENGTH", "16"),
+    ];
+    let mut b = a;
+    b.reverse();
+    let x = support::load_dir_with(&dir, Family::Bert, &a);
+    let y = support::load_dir_with(&dir, Family::Bert, &b);
+    assert_eq!(x.info().checkpoint, y.info().checkpoint);
+}

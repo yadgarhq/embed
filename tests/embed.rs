@@ -101,7 +101,11 @@ async fn one_text_gives_one_unit_vector_and_the_boot_values() {
             .sqrt();
         assert!((norm - 1.0).abs() <= 1e-5, "{var}: L2 norm {norm}");
         assert_eq!(response.model, info.id, "{var}");
-        assert_eq!(response.checkpoint_sha256, info.digest, "{var}");
+        assert_eq!(response.checkpoint_sha256, info.checkpoint, "{var}");
+        assert_eq!(
+            info.checkpoint, info.digest,
+            "{var}: no override, the digest"
+        );
         assert_eq!(
             response.checkpoint_sha256,
             support::manifest_digest(&test_model_dir(var)),
@@ -413,4 +417,33 @@ async fn the_call_record_carries_the_capped_request_id() {
     );
     assert_eq!(record["service"], "embed", "{record}");
     assert_eq!(record["outcome"], "OK", "{record}");
+}
+
+/// THE ANSWER REPORTS THE MODEL'S CHECKPOINT (ADR-1804): the manifest digest
+/// with no override, and a different value once one is set, because the
+/// vectors differ while the digest does not.
+#[tokio::test]
+async fn the_answer_reports_the_checkpoint_the_overrides_make() {
+    for (var, family) in FAMILIES {
+        let dir = test_model_dir(var);
+        let plain = embed(
+            &service(&engine(var, family, 8)),
+            EmbedKind::Document,
+            &["a"],
+        )
+        .await;
+        assert_eq!(
+            plain.checkpoint_sha256,
+            support::manifest_digest(&dir),
+            "{var}"
+        );
+        let over = engine_with(&dir, family, &[("EMBED_MODEL_QUERY_PROMPT", "q: ")]);
+        let answer = embed(&service(&over), EmbedKind::Document, &["a"]).await;
+        assert_eq!(
+            answer.checkpoint_sha256,
+            yadgar_embed::infer::Embedder::info(over.as_ref()).checkpoint,
+            "{var}"
+        );
+        assert_ne!(answer.checkpoint_sha256, plain.checkpoint_sha256, "{var}");
+    }
 }

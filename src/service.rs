@@ -167,7 +167,7 @@ impl Embed {
                 })
                 .collect(),
             model: info.id.clone(),
-            checkpoint_sha256: info.digest.clone(),
+            checkpoint_sha256: info.checkpoint.clone(),
             dimensions: u32::try_from(info.dimension)
                 .map_err(|_| Status::internal("the model's dimension does not fit a u32"))?,
         }))
