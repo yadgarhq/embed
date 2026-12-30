@@ -123,6 +123,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         revision = %info.revision,
         digest = %info.digest,
         dimension = info.dimension,
+        overrides = info.overrides.as_deref().unwrap_or("none"),
         inference_threads = settings.threads,
         inference_concurrency = settings.concurrency,
         inference_batch_size = settings.batch_size,

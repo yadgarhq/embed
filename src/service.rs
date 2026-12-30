@@ -120,7 +120,10 @@ impl Embed {
         let info = self.embedder.info();
         let keys: Vec<Key> = texts
             .iter()
-            .map(|t| self.cache.key(&info.digest, kind, t))
+            .map(|t| {
+                self.cache
+                    .key(&info.digest, info.overrides.as_deref(), kind, t)
+            })
             .collect();
         // ONE READ FOR EVERY TEXT, BEFORE A PERMIT IS ASKED FOR. It is bounded
         // by the cache timeout and by the caller's deadline, whichever comes

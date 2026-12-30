@@ -261,6 +261,123 @@ async fn the_query_prefix_is_the_one_the_model_files_name() {
     }
 }
 
+/// The engine for the tiny encoder in `dir`, with the O-R10 (h) overrides set.
+fn engine_with(
+    dir: &std::path::Path,
+    family: Family,
+    overrides: &[(&str, &str)],
+) -> Arc<Inference> {
+    Arc::new(Inference::new(
+        support::load_dir_with(dir, family, overrides),
+        8,
+    ))
+}
+
+/// THE CHART-VALUE OVERRIDE WINS OVER THE FILES (O-R10 (h)): the model's files
+/// state `query: ` and `passage: `, `model.queryPrompt` states `search: `, so
+/// `QUERY` of a text is `DOCUMENT` of nothing but the override and the text.
+/// The document prefix was not overridden, so it stays the files' `passage: `.
+#[tokio::test]
+async fn a_prompt_override_wins_over_the_model_files_and_leaves_the_other_kind_to_them() {
+    for (var, family) in FAMILIES {
+        let scratch = Scratch::copy_of(&test_model_dir(var));
+        scratch.write(
+            "config_sentence_transformers.json",
+            r#"{"prompts": {"query": "query: ", "passage": "passage: "}}"#,
+        );
+        let files = service(&engine_in(&scratch.0, family, 8));
+        let raw = service(&engine_with(
+            &scratch.0,
+            family,
+            &[
+                ("EMBED_MODEL_QUERY_PROMPT", ""),
+                ("EMBED_MODEL_DOCUMENT_PROMPT", ""),
+            ],
+        ));
+        let overridden = service(&engine_with(
+            &scratch.0,
+            family,
+            &[("EMBED_MODEL_QUERY_PROMPT", "search: ")],
+        ));
+
+        let query = embed(&overridden, EmbedKind::Query, &["borrow checker"]).await;
+        let spelled = embed(&raw, EmbedKind::Document, &["search: borrow checker"]).await;
+        assert_eq!(
+            query.embeddings[0].values, spelled.embeddings[0].values,
+            "{var}: the query prefix is the override"
+        );
+        let files_query = embed(&files, EmbedKind::Query, &["borrow checker"]).await;
+        assert_ne!(
+            query.embeddings[0].values, files_query.embeddings[0].values,
+            "{var}: the override changed the query vector"
+        );
+
+        let document = embed(&overridden, EmbedKind::Document, &["borrow checker"]).await;
+        let files_document = embed(&files, EmbedKind::Document, &["borrow checker"]).await;
+        assert_eq!(
+            document.embeddings[0].values, files_document.embeddings[0].values,
+            "{var}: the document prefix is still the files' `passage: `"
+        );
+    }
+}
+
+/// AN EMPTY OVERRIDE IS AN OVERRIDE, NOT "UNSET": it strips the prefix the
+/// files state, so `QUERY` and `DOCUMENT` of a text embed alike again.
+#[tokio::test]
+async fn an_empty_prompt_override_strips_the_prefix_the_files_state() {
+    for (var, family) in FAMILIES {
+        let scratch = Scratch::copy_of(&test_model_dir(var));
+        scratch.write(
+            "config_sentence_transformers.json",
+            r#"{"prompts": {"query": "query: "}}"#,
+        );
+        let stripped = service(&engine_with(
+            &scratch.0,
+            family,
+            &[("EMBED_MODEL_QUERY_PROMPT", "")],
+        ));
+        let query = embed(&stripped, EmbedKind::Query, &["borrow checker"]).await;
+        let document = embed(&stripped, EmbedKind::Document, &["borrow checker"]).await;
+        assert_eq!(
+            query.embeddings[0].values, document.embeddings[0].values,
+            "{var}: an empty override leaves no query prefix"
+        );
+    }
+}
+
+/// THE SEQUENCE-LIMIT OVERRIDE WINS OVER `sentence_bert_config.json`, longer
+/// or shorter: the files say 16, the override 64, so 40 words are whole; with
+/// no file and an override of 16, the same 40 words are truncated.
+#[tokio::test]
+async fn a_sequence_limit_override_wins_over_the_model_files() {
+    for (var, family) in FAMILIES {
+        let scratch = Scratch::copy_of(&test_model_dir(var));
+        scratch.write("sentence_bert_config.json", r#"{"max_seq_length": 16}"#);
+        let longer = service(&engine_with(
+            &scratch.0,
+            family,
+            &[("EMBED_MODEL_MAX_SEQ_LENGTH", "64")],
+        ));
+        let response = embed(&longer, EmbedKind::Document, &[&words(40)]).await;
+        assert!(
+            !response.embeddings[0].truncated,
+            "{var}: 64 beats the files' 16"
+        );
+
+        let shorter = service(&engine_with(
+            &test_model_dir(var),
+            family,
+            &[("EMBED_MODEL_MAX_SEQ_LENGTH", "16")],
+        ));
+        let response = embed(&shorter, EmbedKind::Document, &[&words(40), &words(5)]).await;
+        assert!(
+            response.embeddings[0].truncated,
+            "{var}: 16 beats the position table"
+        );
+        assert!(!response.embeddings[1].truncated, "{var}");
+    }
+}
+
 /// A sink that keeps every record line.
 #[derive(Default)]
 struct Lines(Mutex<Vec<String>>);

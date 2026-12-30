@@ -15,6 +15,13 @@
 //! never reads an entry an old model wrote (ADR-1661: "a model change never
 //! serves a stale entry"), and no text reaches Valkey in clear.
 //!
+//! **A CHART-VALUE OVERRIDE IS ONE MORE PART** (O-R10 (h)). A prefix or
+//! sequence-limit override changes the vectors and not the digest, so while
+//! one is in effect its canonical form (`ModelInfo::overrides`) follows the
+//! digest. With none, the key is the three parts above, unchanged: a pod
+//! with no override shares its entries with every other such pod, and a roll
+//! that adds or changes an override never reads the old pods' entries.
+//!
 //! **A FAULT COMPUTES.** Every lookup that is not a hit, a fault included, is
 //! a miss to the caller, and a write that fails is dropped (ADR-1661: "A cache
 //! failure degrades to computing the result. It never fails the request.").
@@ -140,13 +147,14 @@ impl VectorCache {
         ))
     }
 
-    /// The key of one text: the checkpoint digest, the kind, the text.
-    pub fn key(&self, digest: &str, kind: Kind, text: &str) -> Key {
-        KeyBuilder::new(&self.ns, &self.kind)
-            .part(digest.as_bytes())
-            .part(kind_part(kind))
-            .part(text.as_bytes())
-            .finish()
+    /// The key of one text: the checkpoint digest, the O-R10 (h) overrides
+    /// when any is in effect (`ModelInfo::overrides`), the kind, the text.
+    pub fn key(&self, digest: &str, overrides: Option<&str>, kind: Kind, text: &str) -> Key {
+        let mut key = KeyBuilder::new(&self.ns, &self.kind).part(digest.as_bytes());
+        if let Some(overrides) = overrides {
+            key = key.part(overrides.as_bytes());
+        }
+        key.part(kind_part(kind)).part(text.as_bytes()).finish()
     }
 
     /// One read for all `keys`, bounded by the configured timeout and, when
@@ -328,12 +336,36 @@ mod tests {
     #[test]
     fn each_part_of_the_key_changes_it() {
         let cache = VectorCache::disabled();
-        let base = cache.key("aa", Kind::Query, "t");
-        assert_eq!(base, cache.key("aa", Kind::Query, "t"));
-        assert_ne!(base, cache.key("bb", Kind::Query, "t"), "the digest");
-        assert_ne!(base, cache.key("aa", Kind::Document, "t"), "the kind");
-        assert_ne!(base, cache.key("aa", Kind::Query, "T"), "the text");
+        let base = cache.key("aa", None, Kind::Query, "t");
+        assert_eq!(base, cache.key("aa", None, Kind::Query, "t"));
+        assert_ne!(base, cache.key("bb", None, Kind::Query, "t"), "the digest");
+        assert_ne!(base, cache.key("aa", None, Kind::Document, "t"), "the kind");
+        assert_ne!(base, cache.key("aa", None, Kind::Query, "T"), "the text");
         assert!(base.as_str().starts_with("yc1:embed:vector:"), "{base}");
+        let overridden = cache.key("aa", Some("o"), Kind::Query, "t");
+        assert_ne!(base, overridden, "an override");
+        assert_ne!(
+            overridden,
+            cache.key("aa", Some("p"), Kind::Query, "t"),
+            "another override"
+        );
+    }
+
+    /// O-R10 (h): AN OVERRIDE IS ONE MORE PART, AFTER THE DIGEST, and only
+    /// when one is in effect; with none the key is the plan's three parts.
+    #[test]
+    fn an_override_in_effect_is_a_key_part_after_the_digest() {
+        let (ns, kind) = names();
+        let expected = KeyBuilder::new(&ns, &kind)
+            .part(b"aa")
+            .part(b"o")
+            .part(b"query")
+            .part(b"t")
+            .finish();
+        assert_eq!(
+            VectorCache::disabled().key("aa", Some("o"), Kind::Query, "t"),
+            expected
+        );
     }
 
     /// The key is the plan's, built here from the library alone: the parts in
@@ -348,7 +380,7 @@ mod tests {
                 .part(b"t")
                 .finish();
             assert_eq!(
-                VectorCache::disabled().key("aa", k, "t"),
+                VectorCache::disabled().key("aa", None, k, "t"),
                 expected,
                 "{word}"
             );

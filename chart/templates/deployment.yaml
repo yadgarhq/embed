@@ -208,6 +208,29 @@ spec:
             # `model.artifact` pins for the pull.
             - name: EMBED_MODEL_SHA256
               value: {{ .Values.model.digest | quote }}
+            {{- /*
+            THE O-R10 (h) OVERRIDES, rendered ONLY WHEN SET. Absent or null means
+            the model's own files (O-R10 (g)), which `model.artifact` pins by
+            digest, so an unset key renders no variable and the binary reads the
+            files: no default here and none compiled in (ADR-0569). Never `if`,
+            `with` or `default` on the prompts: each reads "" as false, and an
+            empty prompt is a real override that strips the files' prefix.
+            Template comments, not YAML ones, so a deployment that sets none
+            renders byte for byte as before.
+            */}}
+            {{- $model := .Values.model }}
+            {{- if and (hasKey $model "queryPrompt") (kindIs "string" $model.queryPrompt) }}
+            - name: EMBED_MODEL_QUERY_PROMPT
+              value: {{ $model.queryPrompt | quote }}
+            {{- end }}
+            {{- if and (hasKey $model "documentPrompt") (kindIs "string" $model.documentPrompt) }}
+            - name: EMBED_MODEL_DOCUMENT_PROMPT
+              value: {{ $model.documentPrompt | quote }}
+            {{- end }}
+            {{- if and (hasKey $model "maxSeqLength") (not (kindIs "invalid" $model.maxSeqLength)) }}
+            - name: EMBED_MODEL_MAX_SEQ_LENGTH
+              value: {{ $model.maxSeqLength | int64 | quote }}
+            {{- end }}
             # `| int64` because helm hands a values-file number over as a
             # float64; `render-checks.yaml` refuses a non-whole value first.
             - name: EMBED_INFERENCE_THREADS

@@ -13,7 +13,9 @@
 //!    never fed to the wrong adapter;
 //! 4. reads the pooling module, whose width is the vector's dimension;
 //! 5. reads the prompts and the sequence limit the model's files state, when
-//!    they ship them (E2, O-R10 (g));
+//!    they ship them (E2, O-R10 (g)), unless a chart value overrides one
+//!    (O-R10 (h): `EMBED_MODEL_QUERY_PROMPT`, `EMBED_MODEL_DOCUMENT_PROMPT`,
+//!    `EMBED_MODEL_MAX_SEQ_LENGTH`; each set one wins over the files);
 //! 6. builds the tokenizer, truncating at that limit and padding nothing, and
 //!    the family's encoder ([`adapter`]).
 //!
@@ -32,8 +34,9 @@ pub use adapter::Encoder;
 pub use files::{ModelFiles, MANIFEST_FILES, OPTIONAL_FILES};
 pub use settings::{
     Family, Settings, SettingsError, INFERENCE_BATCH_SIZE, INFERENCE_CONCURRENCY,
-    INFERENCE_THREADS, MAX_BATCH_SIZE, MAX_CONCURRENCY, MAX_THREADS, MODEL_DIR, MODEL_FAMILY,
-    MODEL_ID, MODEL_REVISION, MODEL_SHA256, VARIABLES,
+    INFERENCE_THREADS, MAX_BATCH_SIZE, MAX_CONCURRENCY, MAX_SEQ_LENGTH, MAX_THREADS, MODEL_DIR,
+    MODEL_DOCUMENT_PROMPT, MODEL_FAMILY, MODEL_ID, MODEL_MAX_SEQ_LENGTH, MODEL_QUERY_PROMPT,
+    MODEL_REVISION, MODEL_SHA256, OVERRIDES, VARIABLES,
 };
 
 /// What boot knows about the loaded model: what the boot log names and what
@@ -47,6 +50,11 @@ pub struct ModelInfo {
     pub digest: String,
     /// The length of every vector this model produces.
     pub dimension: usize,
+    /// The O-R10 (h) overrides in effect, as one canonical JSON object of the
+    /// chart values set (`queryPrompt`, `documentPrompt`, `maxSeqLength`), or
+    /// `None` when none is. They change the vectors but not the digest, so the
+    /// cache keys on them too (`cache.rs`).
+    pub overrides: Option<String>,
 }
 
 /// How token vectors become one text vector, as `1_Pooling/config.json`
@@ -151,6 +159,18 @@ pub enum LoadError {
     },
     #[error("the model file {} is refused: {reason}", path.display())]
     Invalid { path: PathBuf, reason: String },
+    #[error(
+        "{MODEL_MAX_SEQ_LENGTH}={limit} passes the model's position table: {}/config.json \
+         states max_position_embeddings {positions}, so the encoder cannot embed a text that \
+         long. Set `model.maxSeqLength` to at most {positions}, or remove it to use the \
+         model's own limit (O-R10 (h))",
+        dir.display()
+    )]
+    Override {
+        dir: PathBuf,
+        limit: usize,
+        positions: u64,
+    },
 }
 
 /// Load the model `settings` names.
@@ -176,8 +196,8 @@ pub fn load(settings: &Settings) -> Result<Model, LoadError> {
     }
     let (pooling, dimension) = pooling(&files, &config)?;
 
-    let prompts = prompts(&files)?;
-    let (max_tokens, pad_id) = limits(&files, &config)?;
+    let prompts = prompts(&files, settings)?;
+    let (max_tokens, pad_id) = limits(&files, &config, settings.max_seq_length)?;
     let tokenizer = tokenizer(&files, max_tokens)?;
     let weights = files.take("model.safetensors");
     let encoder =
@@ -193,6 +213,7 @@ pub fn load(settings: &Settings) -> Result<Model, LoadError> {
             revision: settings.revision.clone(),
             digest: actual,
             dimension,
+            overrides: overrides(settings),
         },
         tokenizer,
         encoder,
@@ -224,9 +245,44 @@ fn tokenizer(files: &ModelFiles, max_tokens: usize) -> Result<tokenizers::Tokeni
     Ok(tokenizer)
 }
 
+/// The O-R10 (h) overrides `settings` carries, as one JSON object keyed by
+/// chart value, or `None` when none is set. `serde_json` sorts the keys, so
+/// the same overrides always give the same string.
+fn overrides(settings: &Settings) -> Option<String> {
+    let mut set = serde_json::Map::new();
+    if let Some(p) = &settings.query_prompt {
+        set.insert("queryPrompt".into(), Value::from(p.as_str()));
+    }
+    if let Some(p) = &settings.document_prompt {
+        set.insert("documentPrompt".into(), Value::from(p.as_str()));
+    }
+    if let Some(n) = settings.max_seq_length {
+        set.insert("maxSeqLength".into(), Value::from(n));
+    }
+    (!set.is_empty()).then(|| Value::Object(set).to_string())
+}
+
+/// The prompts: each set override (O-R10 (h)) wins; otherwise the one
+/// `config_sentence_transformers.json` states, if the model ships it (O-R10
+/// (g)). A prompt in the file that is not a string is refused rather than
+/// ignored.
+fn prompts(files: &ModelFiles, settings: &Settings) -> Result<Prompts, LoadError> {
+    let from_files = prompts_in_files(files)?;
+    Ok(Prompts {
+        query: match &settings.query_prompt {
+            Some(p) => p.clone(),
+            None => from_files.query,
+        },
+        document: match &settings.document_prompt {
+            Some(p) => p.clone(),
+            None => from_files.document,
+        },
+    })
+}
+
 /// The prompts `config_sentence_transformers.json` states, if the model ships
-/// it. A prompt that is not a string is refused rather than ignored.
-fn prompts(files: &ModelFiles) -> Result<Prompts, LoadError> {
+/// it.
+fn prompts_in_files(files: &ModelFiles) -> Result<Prompts, LoadError> {
     const FILE: &str = "config_sentence_transformers.json";
     let Some(bytes) = files.optional(FILE) else {
         return Ok(Prompts::default());
@@ -254,10 +310,15 @@ fn prompts(files: &ModelFiles) -> Result<Prompts, LoadError> {
     })
 }
 
-/// The sequence limit and the pad id. The limit is `sentence_bert_config.json`'s
+/// The sequence limit and the pad id. The limit is the `model.maxSeqLength`
+/// override when one is set (O-R10 (h)), else `sentence_bert_config.json`'s
 /// `max_seq_length` when the model ships it, else `config.json`'s
 /// `max_position_embeddings`; it may not pass the position table.
-fn limits(files: &ModelFiles, config: &Value) -> Result<(usize, u32), LoadError> {
+fn limits(
+    files: &ModelFiles,
+    config: &Value,
+    stated: Option<usize>,
+) -> Result<(usize, u32), LoadError> {
     const FILE: &str = "sentence_bert_config.json";
     let config_invalid = |reason: String| LoadError::Invalid {
         path: files.path("config.json"),
@@ -272,6 +333,16 @@ fn limits(files: &ModelFiles, config: &Value) -> Result<(usize, u32), LoadError>
         .and_then(Value::as_u64)
         .and_then(|p| u32::try_from(p).ok())
         .ok_or_else(|| config_invalid("it states no pad_token_id".to_string()))?;
+    if let Some(limit) = stated {
+        if u64::try_from(limit).map_or(true, |l| l > positions) {
+            return Err(LoadError::Override {
+                dir: files.dir().to_path_buf(),
+                limit,
+                positions,
+            });
+        }
+        return Ok((limit, pad_id));
+    }
     let limit = match files.optional(FILE) {
         None => positions,
         Some(bytes) => {

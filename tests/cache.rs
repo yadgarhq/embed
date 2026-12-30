@@ -389,6 +389,58 @@ async fn a_new_model_digest_reads_no_entry_written_under_the_old_one() {
     );
 }
 
+/// O-R10 (h): AN OVERRIDE IS A KEY PART. A chart-value override changes the
+/// vectors without changing the checkpoint digest, so during a roll that adds
+/// one, old and new pods share Valkey with the same digest. An entry seeded
+/// under the plain key (no override) is served to the engine with none (the
+/// control) and not to the same model under `model.queryPrompt`, which
+/// computes the text.
+#[tokio::test]
+async fn an_override_reads_no_entry_written_without_it() {
+    let cache = live(1_000).await;
+    let dir = test_model_dir(BERT);
+    let plain = engine(BERT, Family::Bert, 8);
+    let overridden = Arc::new(Inference::new(
+        support::load_dir_with(&dir, Family::Bert, &[("EMBED_MODEL_QUERY_PROMPT", "q: ")]),
+        8,
+    ));
+    assert_eq!(digest(&plain), digest(&overridden), "one checkpoint");
+
+    let texts = fresh(1);
+    let seeded = sentinel(4321.5, dim(&plain));
+    seed(
+        &plan_key(&digest(&plain), EmbedKind::Query, &texts[0]),
+        payload(&seeded, false),
+    )
+    .await;
+
+    let served = call(
+        &service(plain.clone(), Arc::clone(&cache)),
+        request(EmbedKind::Query, &texts),
+    )
+    .await;
+    assert_eq!(
+        served.embeddings[0].values, seeded,
+        "the control: no override reads the plain entry"
+    );
+
+    let before = overridden.passes();
+    let answer = call(
+        &service(overridden.clone(), cache),
+        request(EmbedKind::Query, &texts),
+    )
+    .await;
+    assert_ne!(
+        answer.embeddings[0].values, seeded,
+        "an entry written without the override was served under it"
+    );
+    assert_eq!(
+        overridden.passes() - before,
+        1,
+        "the overridden model computed the text"
+    );
+}
+
 /// THE KIND IS A KEY PART. The kind picks the model's prefix, so a text
 /// embedded as a document is another vector than the same text as a query.
 /// An entry seeded as DOCUMENT is served to a DOCUMENT call (the control) and
