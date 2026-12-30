@@ -17,9 +17,10 @@
 # gRPC callers on 50052 and, when a scrape source is named, Prometheus on 9090.
 # Everything else that reaches these pods is dropped.
 #
-# THE CALLER IS `recall` (E1): `values.yaml` defaults `networkPolicy.clients` to
-# `[recall]`, the one module that embeds a query (ADR-1664). `memory` and `tag`
-# join the list only when their own plans add an embed call.
+# THE CALLERS ARE `recall` (E1) AND `memory` (P8): `values.yaml` defaults
+# `networkPolicy.clients` to `[recall, memory]`. `recall` embeds a query
+# (ADR-1664); `memory` embeds what it stores (M19, ADR-1639). `tag` joins the
+# list only when its own plan adds an embed call.
 #
 # THIS IS ONE OF SIX COPIES OF ONE TEMPLATE. The canonical copy is held in
 # `yadgarhq/iam`; `iam-db`, `embed`, `embed-db`, `project` and `project-db` each
