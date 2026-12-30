@@ -331,5 +331,7 @@ topologySpread:
 
 networkPolicy:
   enabled: false
-  clients: [recall]
+  # `recall` (ADR-1664) and `memory` (M19, ADR-1639: its embedding worker). Both
+  # present a leaf from the estate CA; embed verifies the chain, not a CN.
+  clients: [recall, memory]
   scrapeFrom: {}

@@ -89,13 +89,17 @@ def test_the_model_is_an_image_volume_of_the_artifact_mounted_read_only(tmp_path
     assert not pod["spec"].get("initContainers"), "the model needs no init container"
 
 
-def test_the_network_policy_admits_recall_only_on_50052(tmp_path):
+def test_the_network_policy_admits_recall_and_memory_only_on_50052(tmp_path):
+    """P8 (yaadgaar 1434): `memory` joins `recall`. No namespaceSelector, no other peer."""
     docs = render(tmp_path, {"networkPolicy": {"enabled": True}})
     policy = one(docs, "NetworkPolicy")
     assert policy["spec"]["policyTypes"] == ["Ingress"]
     (rule,) = policy["spec"]["ingress"]
     assert rule["ports"] == [{"protocol": "TCP", "port": 50052}]
-    assert rule["from"] == [{"podSelector": {"matchLabels": {"app": "recall"}}}]
+    assert rule["from"] == [
+        {"podSelector": {"matchLabels": {"app": "recall"}}},
+        {"podSelector": {"matchLabels": {"app": "memory"}}},
+    ]
 
 
 def test_the_resource_requests_are_the_values_given(tmp_path):
