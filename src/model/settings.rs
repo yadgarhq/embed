@@ -1,8 +1,11 @@
-//! The eight `EMBED_*` variables that name the model and size the pool.
+//! The eight `EMBED_*` variables that name the model and size the pool, and
+//! the three optional ones that override what the model's files state.
 //!
 //! **NO COMPILED-IN DEFAULT for any of them (ADR-0569).** The chart renders
-//! each from a schema-declared value, and an absent or empty one refuses the
-//! boot, naming the variable and the chart value an operator edits. Nothing
+//! each of the eight from a schema-declared value, and an absent or empty one
+//! refuses the boot, naming the variable and the chart value an operator
+//! edits. An absent override is not a default either: it means the model's
+//! own files, which the chart pins by digest ([`OVERRIDES`]). Nothing
 //! here touches the filesystem, so a bad family or pool size is refused before
 //! any model file is read.
 
@@ -25,6 +28,33 @@ pub const INFERENCE_THREADS: &str = "EMBED_INFERENCE_THREADS";
 pub const INFERENCE_CONCURRENCY: &str = "EMBED_INFERENCE_CONCURRENCY";
 /// Texts per forward pass (`inferenceBatchSize`, #1341).
 pub const INFERENCE_BATCH_SIZE: &str = "EMBED_INFERENCE_BATCH_SIZE";
+
+/// O-R10 (h): the query prefix, overriding the model files' `prompts.query`
+/// (`model.queryPrompt`). Optional: unset means the files' value.
+pub const MODEL_QUERY_PROMPT: &str = "EMBED_MODEL_QUERY_PROMPT";
+/// O-R10 (h): the document prefix, overriding the model files'
+/// `prompts.document` or `prompts.passage` (`model.documentPrompt`).
+pub const MODEL_DOCUMENT_PROMPT: &str = "EMBED_MODEL_DOCUMENT_PROMPT";
+/// O-R10 (h): the sequence limit in tokens, overriding
+/// `sentence_bert_config.json`'s `max_seq_length` (`model.maxSeqLength`).
+pub const MODEL_MAX_SEQ_LENGTH: &str = "EMBED_MODEL_MAX_SEQ_LENGTH";
+
+/// The largest sequence-limit override, and the chart schema's
+/// `model.maxSeqLength` `maximum`. Boot also refuses one past the model's
+/// own position table.
+pub const MAX_SEQ_LENGTH: usize = 1_048_576;
+
+/// THE THREE OVERRIDES (O-R10 (h)) and the chart value that renders each.
+/// NOT IN [`VARIABLES`]: each is optional, and ABSENT MEANS THE MODEL'S FILES
+/// (O-R10 (g)), which the chart pins by digest. That is the source an unset
+/// override falls back to, never a value compiled in here (ADR-0569). A set
+/// prompt is read verbatim, the empty one included: `""` strips the prefix the
+/// files state.
+pub const OVERRIDES: [(&str, &str); 3] = [
+    (MODEL_QUERY_PROMPT, "model.queryPrompt"),
+    (MODEL_DOCUMENT_PROMPT, "model.documentPrompt"),
+    (MODEL_MAX_SEQ_LENGTH, "model.maxSeqLength"),
+];
 
 /// The largest sub-batch: the request limit, 64 texts (#1341).
 pub const MAX_BATCH_SIZE: usize = 64;
@@ -96,6 +126,10 @@ pub struct Settings {
     pub threads: usize,
     pub concurrency: usize,
     pub batch_size: usize,
+    /// O-R10 (h) overrides; `None` is the model files' value.
+    pub query_prompt: Option<String>,
+    pub document_prompt: Option<String>,
+    pub max_seq_length: Option<usize>,
 }
 
 /// Why the settings were refused. Every sentence starts with the variable, and
@@ -175,6 +209,12 @@ impl Settings {
         let threads = number(VARIABLES[5], &get(5)?, MAX_THREADS)?;
         let concurrency = number(VARIABLES[6], &get(6)?, MAX_CONCURRENCY)?;
         let batch_size = number(VARIABLES[7], &get(7)?, MAX_BATCH_SIZE)?;
+        let query_prompt = lookup(OVERRIDES[0].0);
+        let document_prompt = lookup(OVERRIDES[1].0);
+        let max_seq_length = match lookup(OVERRIDES[2].0) {
+            None => None,
+            Some(value) => Some(bounded(OVERRIDES[2], &value, 2, MAX_SEQ_LENGTH)?),
+        };
         Ok(Self {
             dir,
             id,
@@ -184,23 +224,36 @@ impl Settings {
             threads,
             concurrency,
             batch_size,
+            query_prompt,
+            document_prompt,
+            max_seq_length,
         })
     }
 }
 
 /// A whole number from 1 to `max`, for the variable and chart value given.
 fn number(
-    (var, chart): (&'static str, &'static str),
+    named: (&'static str, &'static str),
     value: &str,
     max: usize,
 ) -> Result<usize, SettingsError> {
+    bounded(named, value, 1, max)
+}
+
+/// A whole number from `min` to `max`, for the variable and chart value given.
+fn bounded(
+    (var, chart): (&'static str, &'static str),
+    value: &str,
+    min: usize,
+    max: usize,
+) -> Result<usize, SettingsError> {
     match value.parse::<usize>() {
-        Ok(n) if (1..=max).contains(&n) => Ok(n),
+        Ok(n) if (min..=max).contains(&n) => Ok(n),
         _ => Err(SettingsError::Number {
             var,
             chart,
             value: value.to_string(),
-            wanted: format!("a whole number from 1 to {max}"),
+            wanted: format!("a whole number from {min} to {max}"),
         }),
     }
 }
@@ -244,6 +297,54 @@ mod tests {
             let error = parse(&vars).unwrap_err().to_string();
             assert!(error.starts_with(&format!("{var} is NOT SET")), "{error}");
             assert!(error.contains(&format!("`{chart}`")), "{error}");
+        }
+    }
+
+    /// O-R10 (h): ABSENT MEANS THE MODEL'S FILES. None of the three override
+    /// variables is required, and an environment with none of them reads as
+    /// no override at all, never as a compiled-in value.
+    #[test]
+    fn the_overrides_are_absent_when_unset() {
+        let settings = parse(&full()).unwrap();
+        assert_eq!(settings.query_prompt, None);
+        assert_eq!(settings.document_prompt, None);
+        assert_eq!(settings.max_seq_length, None);
+        for (var, _) in OVERRIDES {
+            assert!(
+                !VARIABLES.iter().any(|(v, _)| *v == var),
+                "{var} is optional"
+            );
+        }
+    }
+
+    /// A SET PROMPT IS READ VERBATIM, THE EMPTY ONE INCLUDED: `""` is the
+    /// override that strips a prefix the model's files state, so it is never
+    /// read as "unset". The sequence limit is a whole number.
+    #[test]
+    fn a_set_override_is_read_verbatim_and_an_empty_prompt_is_an_override() {
+        let mut vars = full();
+        vars.push((MODEL_QUERY_PROMPT, "search: ".to_string()));
+        vars.push((MODEL_DOCUMENT_PROMPT, String::new()));
+        vars.push((MODEL_MAX_SEQ_LENGTH, "128".to_string()));
+        let settings = parse(&vars).unwrap();
+        assert_eq!(settings.query_prompt.as_deref(), Some("search: "));
+        assert_eq!(settings.document_prompt.as_deref(), Some(""));
+        assert_eq!(settings.max_seq_length, Some(128));
+    }
+
+    #[test]
+    fn a_sequence_limit_that_is_not_a_whole_number_from_2_is_refused_naming_the_chart_value() {
+        for bad in ["", "0", "1", "abc", "16.5", "-3", "1048577"] {
+            let mut vars = full();
+            vars.push((MODEL_MAX_SEQ_LENGTH, bad.to_string()));
+            let error = parse(&vars).unwrap_err().to_string();
+            assert!(error.starts_with(MODEL_MAX_SEQ_LENGTH), "{bad:?}: {error}");
+            assert!(error.contains("`model.maxSeqLength`"), "{bad:?}: {error}");
+        }
+        for good in ["2", "1048576"] {
+            let mut vars = full();
+            vars.push((MODEL_MAX_SEQ_LENGTH, good.to_string()));
+            assert!(parse(&vars).is_ok(), "{good}");
         }
     }
 

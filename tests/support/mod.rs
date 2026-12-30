@@ -489,7 +489,20 @@ pub fn settings(
     sha256: &str,
     batch_size: usize,
 ) -> yadgar_embed::model::Settings {
-    let vars = [
+    settings_with(dir, family, sha256, batch_size, &[])
+}
+
+/// As [`settings`], with the O-R10 (h) override variables in `overrides` set
+/// as well (`EMBED_MODEL_QUERY_PROMPT`, `EMBED_MODEL_DOCUMENT_PROMPT`,
+/// `EMBED_MODEL_MAX_SEQ_LENGTH`). A variable not listed there is unset.
+pub fn settings_with(
+    dir: &Path,
+    family: yadgar_embed::model::Family,
+    sha256: &str,
+    batch_size: usize,
+    overrides: &[(&str, &str)],
+) -> yadgar_embed::model::Settings {
+    let mut vars = vec![
         ("EMBED_MODEL_DIR", dir.display().to_string()),
         ("EMBED_MODEL_ID", "test/tiny".to_string()),
         ("EMBED_MODEL_FAMILY", family.to_string()),
@@ -499,6 +512,7 @@ pub fn settings(
         ("EMBED_INFERENCE_CONCURRENCY", "1".to_string()),
         ("EMBED_INFERENCE_BATCH_SIZE", batch_size.to_string()),
     ];
+    vars.extend(overrides.iter().map(|(k, v)| (*k, (*v).to_string())));
     yadgar_embed::model::Settings::from_lookup(|k| {
         vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone())
     })
@@ -515,4 +529,21 @@ pub const FAMILIES: [(&str, yadgar_embed::model::Family); 2] = [
 pub fn load_dir(dir: &Path, family: yadgar_embed::model::Family) -> yadgar_embed::model::Model {
     yadgar_embed::model::load(&settings(dir, family, &manifest_digest(dir), 8))
         .unwrap_or_else(|e| panic!("{} must load as {family}: {e}", dir.display()))
+}
+
+/// The model in `dir`, loaded under its own manifest digest with the O-R10 (h)
+/// override variables in `overrides` set.
+pub fn load_dir_with(
+    dir: &Path,
+    family: yadgar_embed::model::Family,
+    overrides: &[(&str, &str)],
+) -> yadgar_embed::model::Model {
+    yadgar_embed::model::load(&settings_with(
+        dir,
+        family,
+        &manifest_digest(dir),
+        8,
+        overrides,
+    ))
+    .unwrap_or_else(|e| panic!("{} must load with {overrides:?}: {e}", dir.display()))
 }

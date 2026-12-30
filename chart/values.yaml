@@ -38,6 +38,21 @@ replicaCount: 2
 #   what the registry serves, that one is what the binary reads.
 # - `dir`: where the volume is mounted, rendered as EMBED_MODEL_DIR. The image
 #   holds nothing there (`tests/containerfile.rs`).
+#
+# THE OVERRIDES (O-R10 (h)): three OPTIONAL keys, unset here on purpose. The
+# prefixes and the sequence limit come from the model's own files
+# (`config_sentence_transformers.json` `prompts`, `sentence_bert_config.json`
+# `max_seq_length`; O-R10 (g)), which `artifact` pins by digest. Set a key
+# only to override its file value; absent or null keeps the file's, so this
+# is no default (ADR-0569). Each set key renders one variable, and only then:
+# - `queryPrompt`: the query prefix, EMBED_MODEL_QUERY_PROMPT. `""` is an
+#   override too: it strips the prefix the files state.
+# - `documentPrompt`: the document prefix, EMBED_MODEL_DOCUMENT_PROMPT. Same
+#   rule; it replaces `prompts.document` (or `prompts.passage`).
+# - `maxSeqLength`: the sequence limit in tokens, EMBED_MODEL_MAX_SEQ_LENGTH,
+#   an integer from 2. Boot refuses one past the model's position table.
+# An override changes the vectors and not `digest`, so the vector cache keys
+# on it as well (`src/cache.rs`).
 model:
   dir: /var/run/model
 

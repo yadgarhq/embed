@@ -333,3 +333,45 @@ fn a_sequence_limit_past_the_position_table_is_refused() {
     .to_string();
     assert!(error.contains("513") && error.contains("512"), "{error}");
 }
+
+/// O-R10 (h): A SEQUENCE-LIMIT OVERRIDE PAST THE POSITION TABLE IS REFUSED,
+/// naming the variable and the chart value an operator edits, not a file.
+#[test]
+fn a_sequence_limit_override_past_the_position_table_is_refused_naming_the_chart_value() {
+    let dir = test_model_dir(BERT);
+    let error = model::load(&support::settings_with(
+        &dir,
+        Family::Bert,
+        &manifest_digest(&dir),
+        8,
+        &[("EMBED_MODEL_MAX_SEQ_LENGTH", "513")],
+    ))
+    .expect_err("refused")
+    .to_string();
+    assert!(error.contains("513") && error.contains("512"), "{error}");
+    assert!(error.contains("EMBED_MODEL_MAX_SEQ_LENGTH"), "{error}");
+    assert!(error.contains("`model.maxSeqLength`"), "{error}");
+}
+
+/// THE OVERRIDES IN EFFECT ARE PART OF WHAT THE MODEL IS: none set, none
+/// recorded (the cache key and the boot log stay as (g) left them); each set
+/// one recorded, so two pods that differ only by an override never share a
+/// cache entry.
+#[test]
+fn the_overrides_in_effect_are_recorded_and_absent_ones_are_not() {
+    let dir = test_model_dir(BERT);
+    assert_eq!(support::load_dir(&dir, Family::Bert).info().overrides, None);
+    let a = support::load_dir_with(&dir, Family::Bert, &[("EMBED_MODEL_QUERY_PROMPT", "")]);
+    let b = support::load_dir_with(&dir, Family::Bert, &[("EMBED_MODEL_QUERY_PROMPT", "q: ")]);
+    let c = support::load_dir_with(&dir, Family::Bert, &[("EMBED_MODEL_DOCUMENT_PROMPT", "")]);
+    let d = support::load_dir_with(&dir, Family::Bert, &[("EMBED_MODEL_MAX_SEQ_LENGTH", "16")]);
+    let recorded: Vec<_> = [&a, &b, &c, &d]
+        .iter()
+        .map(|m| m.info().overrides.clone().expect("an override is recorded"))
+        .collect();
+    for (i, x) in recorded.iter().enumerate() {
+        for y in &recorded[i + 1..] {
+            assert_ne!(x, y, "two different overrides record alike");
+        }
+    }
+}

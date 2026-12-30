@@ -154,6 +154,21 @@ MODEL_TYPED = {
     "model.artifact": {"type": "string", "pattern": "^[^@\\s]+@sha256:[0-9a-f]{64}$"},
 }
 
+# THE OPTIONAL MODEL LEAVES (O-R10 (h), yaadgaar #1391): the chart-value
+# override of the prefixes and the sequence limit the model's files state.
+# Declared and typed, but neither `required` nor in `values.yaml`: ABSENT OR
+# NULL MEANS THE MODEL'S OWN FILES, which `model.artifact` pins by digest, so
+# there is no default to ship (ADR-0569). `test_o_r10_overrides_chart.py` holds
+# their render. Subtracted from the key-set census like REQUIRED_NO_DEFAULT,
+# and the shapes are checked here so the census cannot pass on a stray leaf.
+MODEL_OPTIONAL = {
+    "model.queryPrompt": {"anyOf": [{"type": "null"}, {"type": "string"}]},
+    "model.documentPrompt": {"anyOf": [{"type": "null"}, {"type": "string"}]},
+    "model.maxSeqLength": {
+        "anyOf": [{"type": "null"}, {"type": "integer", "minimum": 2, "maximum": 1048576}]
+    },
+}
+
 # BLOCKS THAT ARE REQUIRED WHOLE: the root lists `resources` and `model`, and
 # `resources` lists `requests`. Each is a block, not a leaf, so it is in neither
 # set above.
@@ -344,9 +359,9 @@ def test_the_schema_closes_every_block():
 def test_the_schema_declares_exactly_the_keys_values_yaml_and_the_extras_supply():
     # REQUIRED_NO_DEFAULT keys are declared in the schema but deliberately
     # absent from `values.yaml` (ADR-0845) — see that set's own comment.
-    assert declared_key_set(load_schema()) - set(REQUIRED_NO_DEFAULT) == supplied_key_set(
-        load_values()
-    )
+    assert declared_key_set(load_schema()) - set(REQUIRED_NO_DEFAULT) - set(
+        MODEL_OPTIONAL
+    ) == supplied_key_set(load_values())
 
 
 def test_the_schema_declares_global_as_a_bare_open_map():
@@ -394,6 +409,8 @@ def test_the_model_leaves_carry_the_shapes_the_plan_rules():
         assert model["properties"][path.split(".", 1)[1]] == expected, path
     assert load_values()["model"] == {"dir": "/var/run/model"}
     assert load_values()["inferenceBatchSize"] == 8
+    for path, expected in MODEL_OPTIONAL.items():
+        assert model["properties"][path.split(".", 1)[1]] == expected, path
 
 
 def test_no_type_enum_default_or_required_anywhere():
@@ -426,6 +443,7 @@ def test_the_retained_leaves_are_untyped_task_ships_none():
             or path in REQUIRED_DEFAULTED_BOOLEAN
             or path in REQUIRED_BOUNDED_INTEGER
             or path in MODEL_TYPED
+            or path in MODEL_OPTIONAL
         ):
             continue
         leaf = schema

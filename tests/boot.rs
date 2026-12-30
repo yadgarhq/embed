@@ -205,6 +205,9 @@ fn the_boot_log_names_the_model_id_family_revision_digest_and_dimension() {
         assert_eq!(fields["revision"], get("EMBED_MODEL_REVISION"), "{line}");
         assert_eq!(fields["digest"], get("EMBED_MODEL_SHA256"), "{line}");
         assert_eq!(fields["dimension"], 32, "{line}");
+        // O-R10 (h): no override variable is set, so the prompts and the
+        // sequence limit are the model files' and the line says so.
+        assert_eq!(fields["overrides"], "none", "{line}");
         booted.terminate();
         let status = booted.wait_for_exit("after SIGTERM", MARGIN);
         assert!(
