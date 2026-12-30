@@ -59,8 +59,11 @@ and `artifact` (ADR-1820). No source file names a model;
   `max_position_embeddings`. `model.maxSeqLength` overrides it (O-R10 (h)),
   never past the position table. A longer text is cut to the limit and marked
   `truncated`. The limit in `tokenizer.json` is not used. An override changes
-  the vectors but not the checkpoint digest, so the vector cache keys on the
-  overrides in effect as well.
+  the vectors but not the manifest digest, so the vector cache keys on the
+  overrides in effect as well, and the reported `checkpoint_sha256` changes
+  with them: with no override it is the manifest digest, with any it is the
+  lowercase hex SHA-256 of the manifest digest, one `\n` byte and the
+  canonical overrides JSON the cache key carries (ADR-1804).
 - **Sub-batches.** One forward pass holds at most
   `EMBED_INFERENCE_BATCH_SIZE` texts, padded to its own longest text, so the
   peak memory follows the sub-batch and not the request (#1341).

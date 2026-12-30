@@ -55,6 +55,29 @@ pub struct ModelInfo {
     /// `None` when none is. They change the vectors but not the digest, so the
     /// cache keys on them too (`cache.rs`).
     pub overrides: Option<String>,
+    /// The checkpoint the service reports (`checkpoint_sha256`), computed once
+    /// at boot by [`checkpoint`]: the manifest digest when no override is in
+    /// effect, else a digest over the manifest digest and the overrides.
+    pub checkpoint: String,
+}
+
+/// The separator between the manifest digest and the canonical overrides in
+/// the checkpoint derivation: one `\n` byte. Neither side holds one (a hex
+/// digest, and a JSON object whose strings escape newlines).
+const CHECKPOINT_SEPARATOR: &str = "\n";
+
+/// The checkpoint a model reports (ADR-1804). With no override it is `digest`
+/// itself, so no existing install changes. With any it is the lowercase hex
+/// SHA-256 of `digest`, [`CHECKPOINT_SEPARATOR`], then the canonical
+/// overrides string (`ModelInfo::overrides`, the same one the cache key
+/// carries), so two pods whose vectors differ never report one value.
+pub fn checkpoint(digest: &str, overrides: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    let Some(overrides) = overrides else {
+        return digest.to_string();
+    };
+    let hash = Sha256::digest(format!("{digest}{CHECKPOINT_SEPARATOR}{overrides}").as_bytes());
+    hash.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// How token vectors become one text vector, as `1_Pooling/config.json`
@@ -206,14 +229,16 @@ pub fn load(settings: &Settings) -> Result<Model, LoadError> {
             reason,
         })?;
 
+    let overrides = overrides(settings);
     Ok(Model {
         info: ModelInfo {
+            checkpoint: checkpoint(&actual, overrides.as_deref()),
             id: settings.id.clone(),
             family: settings.family,
             revision: settings.revision.clone(),
             digest: actual,
             dimension,
-            overrides: overrides(settings),
+            overrides,
         },
         tokenizer,
         encoder,

@@ -122,6 +122,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         family = %info.family,
         revision = %info.revision,
         digest = %info.digest,
+        checkpoint = %info.checkpoint,
         dimension = info.dimension,
         overrides = info.overrides.as_deref().unwrap_or("none"),
         inference_threads = settings.threads,
