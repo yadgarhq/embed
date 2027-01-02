@@ -1,0 +1,30 @@
+# The real weights embed serves (recall P13, ADR-1820, O-R10 (c')).
+#
+# The `weights` workflow reads this file. `publish.py build` fetches every
+# `file` from huggingface.co at the `model` line's revision, checks each against
+# its SHA-256, checks the manifest digest (the last field of the `model` line:
+# the chart's `model.digest`, which the binary recomputes at boot), and lays the
+# files out as a FROM-scratch OCI image with one uncompressed tar layer, tagged
+# with the first 12 hex digits of the revision. A push to main publishes it to
+# `repository`; the chart's `model.artifact` is `<repository>@<content digest>`
+# from that run's summary. An OCI repository name is lower case, so the
+# repository is the model id lower-cased.
+#
+# The files are the four the loader reads (src/model/files.rs MANIFEST_FILES)
+# plus both files it reads when present (OPTIONAL_FILES), because the model card
+# ships both, so the digest covers them (embed#18, #1390).
+# `sentence_bert_config.json` carries `max_seq_length` 256; the build refuses a
+# model without it, so the loader's 512 fallback never ships silently.
+# `scripts/tests/test_weights.py` holds the lists equal to the loader's.
+# The model is ADR-1875's. Apache-2.0 (model card); its MS MARCO training data
+# is accepted for non-commercial use, ADR-1902.
+
+model sentence-transformers/all-MiniLM-L6-v2 1110a243fdf4706b3f48f1d95db1a4f5529b4d41 bert a33209b6395386215b33d0a9c71cac13370fcb93d344e991890cae0a75b04b9c
+repository ghcr.io/yadgarhq/models/sentence-transformers/all-minilm-l6-v2
+
+file 1_Pooling/config.json 4be450dde3b0273bb9787637cfbd28fe04a7ba6ab9d36ac48e92b11e350ffc23
+file config.json 953f9c0d463486b10a6871cc2fd59f223b2c70184f49815e7efbcab5d8908b41
+file config_sentence_transformers.json 061ca9d39661d6c6d6de5ba27f79a1cd5770ea247f8d46412a68a498dc5ac9f3
+file model.safetensors 53aa51172d142c89d9012cce15ae4d6cc0ca6895895114379cacb4fab128d9db
+file sentence_bert_config.json fc1993fde0a95c24ec6c022539d41cf6e2f7c9721e5415d6fb6897472a9cd4b7
+file tokenizer.json be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037
